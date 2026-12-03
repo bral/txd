@@ -2,8 +2,9 @@ use crate::config::{LintConfig, RepoConfig};
 use crate::cow::{promote_mutations_atomic, resolve_same_volume_slots_root};
 use crate::db::{MetricsSummary, SpecAssertion, StateDb, SymbolLock, is_test_file_path};
 use crate::git_tree::{
-    DirtyWorktreePaths, GitPaths, commit_sandbox_to_branch, compute_lockfile_hash,
-    compute_sandbox_tree_sha, head_commit_sha, list_worktree_dirty_paths,
+    DirtyWorktreePaths, GitPaths, checkout_index_paths_to_dir, commit_sandbox_to_branch,
+    compute_lockfile_hash, compute_sandbox_tree_sha, head_commit_sha, list_worktree_dirty_paths,
+    read_staged_snapshot, validate_git_index_file,
 };
 use crate::invariants::{InvariantEngine, InvariantGuidance};
 use crate::spec_index::{
@@ -114,6 +115,10 @@ pub enum DaemonRequest {
         dry_run: bool,
     },
     VerifyWorktree,
+    VerifyStaged {
+        #[serde(default)]
+        index_file: Option<String>,
+    },
     Status,
 }
 
@@ -911,6 +916,10 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
         }
         DaemonRequest::VerifyWorktree => {
             let resp = execute_verify_worktree(state);
+            let _ = write_json(&mut stream, &resp);
+        }
+        DaemonRequest::VerifyStaged { index_file } => {
+            let resp = execute_verify_staged(state, index_file.as_deref());
             let _ = write_json(&mut stream, &resp);
         }
     }
@@ -1908,9 +1917,51 @@ fn head_tree_sha(git_paths: &GitPaths) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn empty_verify_receipt_response(
+    state: &DaemonState,
+    tree_sha: String,
+    lockfile_sha: &str,
+    git_t0: Instant,
+    total_t0: Instant,
+) -> ApplyResponse {
+    let verified_stages = state
+        .db
+        .lock()
+        .unwrap()
+        .verified_stages(&tree_sha, lockfile_sha)
+        .unwrap_or_default();
+    ApplyResponse {
+        ok: true,
+        stage_failed: None,
+        errors: Vec::new(),
+        slot_used: 0,
+        verified_stages,
+        affected_specs_run: Vec::new(),
+        passed_tests: 0,
+        tree_sha: Some(tree_sha),
+        commit_sha: None,
+        branch: None,
+        formatted_files: Vec::new(),
+        deleted_files: Vec::new(),
+        timings: ApplyTimings {
+            lint_ms: 0.0,
+            typecheck_ms: 0.0,
+            specs_ms: 0.0,
+            git_receipt_ms: git_t0.elapsed().as_secs_f64() * 1000.0,
+            total_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+        },
+    }
+}
+
 fn execute_verify_worktree(state: &DaemonState) -> ApplyResponse {
     let resp = execute_verify_worktree_inner(state);
     record_apply_response_metric(state, "verify_worktree", &resp);
+    resp
+}
+
+fn execute_verify_staged(state: &DaemonState, raw_index_file: Option<&str>) -> ApplyResponse {
+    let resp = execute_verify_staged_inner(state, raw_index_file);
+    record_apply_response_metric(state, "verify_staged", &resp);
     resp
 }
 
@@ -1931,52 +1982,206 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
             Ok(s) => s,
             Err(e) => return fail_apply("git_tree", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
         };
-        let verified_stages = state
-            .db
-            .lock()
-            .unwrap()
-            .verified_stages(&tree_sha, &lockfile_sha)
-            .unwrap_or_default();
-        let git_receipt_ms = git_t0.elapsed().as_secs_f64() * 1000.0;
-        let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
-        return ApplyResponse {
-            ok: true,
-            stage_failed: None,
-            errors: Vec::new(),
-            slot_used: 0,
-            verified_stages,
-            affected_specs_run: Vec::new(),
-            passed_tests: 0,
-            tree_sha: Some(tree_sha),
-            commit_sha: None,
-            branch: None,
-            formatted_files: Vec::new(),
-            deleted_files: Vec::new(),
-            timings: ApplyTimings {
-                lint_ms: 0.0,
-                typecheck_ms: 0.0,
-                specs_ms: 0.0,
-                git_receipt_ms,
-                total_ms,
-            },
-        };
+        return empty_verify_receipt_response(state, tree_sha, &lockfile_sha, git_t0, total_t0);
     }
 
     let mut present_text_files: Vec<(String, String)> = Vec::with_capacity(dirty.present.len());
-    let mut all_seed_paths: Vec<String> = Vec::with_capacity(dirty.present.len() + dirty.deleted.len());
-    let mut dirty_spec_files: Vec<String> = Vec::new();
     for rel in &dirty.present {
+        if let Ok(content) = fs::read_to_string(repo_root.join(rel)) {
+            present_text_files.push((rel.to_string_lossy().replace('\\', "/"), content));
+        }
+    }
+
+    let mut slot = state.slots.acquire();
+    let slot_used = slot.slot_id;
+    let invalidated = match slot.stage_mutations(repo_root, Some(&dirty), &[], &[]) {
+        Ok(inv) => inv,
+        Err(e) => return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0),
+    };
+
+    let ts_overrides: Vec<(PathBuf, String)> = present_text_files
+        .iter()
+        .map(|(p, c)| (PathBuf::from(p), c.clone()))
+        .collect();
+
+    run_verify_pipeline(
+        state,
+        &mut slot,
+        &invalidated,
+        &dirty.present,
+        &dirty.deleted,
+        &dirty.untracked,
+        &present_text_files,
+        &dirty.present,
+        &dirty.deleted,
+        ts_overrides,
+        Vec::new(),
+        &dirty.deleted,
+        None,
+        &lockfile_sha,
+        total_t0,
+    )
+}
+
+fn execute_verify_staged_inner(state: &DaemonState, raw_index_file: Option<&str>) -> ApplyResponse {
+    let total_t0 = Instant::now();
+    refresh_repo_state_if_stale(state);
+    let repo_root = state.git_paths.worktree_root.as_path();
+    let lockfile_sha = state.lockfile_sha.lock().unwrap().clone();
+
+    let index_file = match validate_git_index_file(&state.git_paths, raw_index_file) {
+        Ok(f) => f,
+        Err(e) => return fail_apply("git_index", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+    };
+    let snap = match read_staged_snapshot(&state.git_paths, index_file.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return fail_apply("git_status", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+    };
+    if snap.staged_present.is_empty() && snap.staged_deleted.is_empty() {
+        return empty_verify_receipt_response(
+            state,
+            snap.tree_sha,
+            &lockfile_sha,
+            Instant::now(),
+            total_t0,
+        );
+    }
+
+    let worktree_dirty = match list_worktree_dirty_paths(&state.git_paths) {
+        Ok(d) => d,
+        Err(e) => return fail_apply("git_status", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+    };
+
+    let staged_set: BTreeSet<&Path> = snap
+        .staged_present
+        .iter()
+        .chain(snap.staged_deleted.iter())
+        .map(PathBuf::as_path)
+        .collect();
+
+    let mut index_restore_pb: Vec<PathBuf> = Vec::new();
+    let mut untracked_remove_pb: Vec<PathBuf> = Vec::new();
+    for p in worktree_dirty
+        .present
+        .iter()
+        .chain(worktree_dirty.deleted.iter())
+    {
+        if staged_set.contains(p.as_path()) {
+            continue;
+        }
+        if snap.index_all.contains(p) {
+            index_restore_pb.push(p.clone());
+        } else {
+            untracked_remove_pb.push(p.clone());
+        }
+    }
+
+    let mut slot = state.slots.acquire();
+    let slot_used = slot.slot_id;
+    let mut invalidated = match slot.stage_mutations(repo_root, None, &[], &snap.staged_deleted) {
+        Ok(inv) => inv,
+        Err(e) => return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0),
+    };
+
+    for p in &untracked_remove_pb {
+        let _ = fs::remove_file(slot.repo_dir.join(p));
+        let s = p.to_string_lossy().replace('\\', "/");
+        if !invalidated.contains(&s) {
+            invalidated.push(s);
+        }
+    }
+
+    let mut checkout_paths = snap.staged_present.clone();
+    checkout_paths.extend(index_restore_pb.iter().cloned());
+    if let Err(e) = checkout_index_paths_to_dir(
+        &state.git_paths,
+        index_file.as_deref(),
+        &slot.repo_dir,
+        &checkout_paths,
+    ) {
+        return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0);
+    }
+    slot.track_generated_paths(&checkout_paths);
+    slot.track_generated_paths(&untracked_remove_pb);
+    for p in &checkout_paths {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if !invalidated.contains(&s) {
+            invalidated.push(s);
+        }
+    }
+
+    let mut present_text_files: Vec<(String, String)> =
+        Vec::with_capacity(snap.staged_present.len());
+    for rel in &snap.staged_present {
+        if let Ok(content) = fs::read_to_string(slot.repo_dir.join(rel)) {
+            present_text_files.push((rel.to_string_lossy().replace('\\', "/"), content));
+        }
+    }
+
+    let ts_overrides: Vec<(PathBuf, String)> = present_text_files
+        .iter()
+        .map(|(p, c)| (PathBuf::from(p), c.clone()))
+        .collect();
+    let mut ts_context_overrides: Vec<(PathBuf, String)> = Vec::new();
+    for rel in &index_restore_pb {
+        if let Ok(content) = fs::read_to_string(slot.repo_dir.join(rel)) {
+            ts_context_overrides.push((rel.clone(), content));
+        }
+    }
+    let mut ts_deleted = snap.staged_deleted.clone();
+    ts_deleted.extend(untracked_remove_pb);
+
+    run_verify_pipeline(
+        state,
+        &mut slot,
+        &invalidated,
+        &snap.staged_present,
+        &snap.staged_deleted,
+        &BTreeSet::new(),
+        &present_text_files,
+        &snap.staged_present,
+        &snap.staged_deleted,
+        ts_overrides,
+        ts_context_overrides,
+        &ts_deleted,
+        Some(snap.tree_sha),
+        &lockfile_sha,
+        total_t0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_verify_pipeline(
+    state: &DaemonState,
+    slot: &mut crate::warm_vitest::SlotGuard<'_>,
+    invalidated: &[String],
+    changed_present: &[PathBuf],
+    changed_deleted: &[PathBuf],
+    untracked_set: &BTreeSet<String>,
+    present_text_files: &[(String, String)],
+    disk_sync_present: &[PathBuf],
+    disk_sync_deleted: &[PathBuf],
+    ts_overrides: Vec<(PathBuf, String)>,
+    mut generated_overrides: Vec<(PathBuf, String)>,
+    ts_deleted: &[PathBuf],
+    known_tree_sha: Option<String>,
+    lockfile_sha: &str,
+    total_t0: Instant,
+) -> ApplyResponse {
+    let repo_root = state.git_paths.worktree_root.as_path();
+    let slot_used = slot.slot_id;
+
+    let mut all_seed_paths: Vec<String> =
+        Vec::with_capacity(changed_present.len() + changed_deleted.len());
+    let mut dirty_spec_files: Vec<String> = Vec::new();
+    for rel in changed_present {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if is_test_file_path(&rel_str) {
             dirty_spec_files.push(rel_str.clone());
         }
-        all_seed_paths.push(rel_str.clone());
-        if let Ok(content) = fs::read_to_string(repo_root.join(rel)) {
-            present_text_files.push((rel_str, content));
-        }
+        all_seed_paths.push(rel_str);
     }
-    let deleted_strings: Vec<String> = dirty
-        .deleted
+    let deleted_strings: Vec<String> = changed_deleted
         .iter()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .collect();
@@ -1991,9 +2196,9 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
         .invariants
         .lock()
         .unwrap()
-        .check_files(&present_text_files);
+        .check_files(present_text_files);
     if !inv_errors.is_empty() {
-        return fail_apply("guardrails", inv_errors, 0, 0.0, 0.0, 0.0, total_t0);
+        return fail_apply("guardrails", inv_errors, slot_used, 0.0, 0.0, 0.0, total_t0);
     }
 
     // 2. Compute impact plan BEFORE re-indexing so deleted files pull in importers
@@ -2001,10 +2206,10 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
         &state.db.lock().unwrap(),
         &state.ws_meta,
         &all_seed_paths,
-        &dirty.untracked,
+        untracked_set,
     ) {
         Ok(plan) => plan,
-        Err(e) => return fail_apply("spec_graph", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+        Err(e) => return fail_apply("spec_graph", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0),
     };
     for sp in dirty_spec_files {
         if !impact.affected_specs.contains(&sp) {
@@ -2014,20 +2219,12 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
 
     let mut verified_stages: Vec<String> = Vec::new();
 
-    // 3. Stage all dirty present & deleted files into an isolated CoW slot
-    let mut slot = state.slots.acquire();
-    let slot_used = slot.slot_id;
-    let invalidated = match slot.stage_mutations(repo_root, Some(&dirty), &[], &[]) {
-        Ok(inv) => inv,
-        Err(e) => return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0),
-    };
-
-    // 4. Run check-only formatters + linters so slot TreeSHA matches human working tree verbatim
+    // 3. Run check-only formatters + linters so slot TreeSHA matches target tree verbatim
     let lint_t0 = Instant::now();
     if let Err((stage, err)) = run_slot_linters_and_formatters(
         state,
         &slot.repo_dir,
-        &present_text_files,
+        present_text_files,
         true,
         &mut verified_stages,
     ) {
@@ -2036,16 +2233,11 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
     }
     let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 5. Route/configured codegen + warm tsserver check (skipped cleanly on JS-only repos)
+    // 4. Route/configured codegen + warm tsserver check (skipped cleanly on JS-only repos)
     let ts_t0 = Instant::now();
-    let mut all_changed_pb: Vec<PathBuf> = dirty.present.clone();
-    all_changed_pb.extend(dirty.deleted.clone());
+    let mut all_changed_pb: Vec<PathBuf> = changed_present.to_vec();
+    all_changed_pb.extend(changed_deleted.iter().cloned());
 
-    let ts_overrides: Vec<(PathBuf, String)> = present_text_files
-        .iter()
-        .map(|(p, c)| (PathBuf::from(p), c.clone()))
-        .collect();
-    let mut generated_overrides: Vec<(PathBuf, String)> = Vec::new();
     match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
         Ok(mut gen_files) => {
             gen_files.retain(|(rel, text)| {
@@ -2089,11 +2281,11 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
     let typecheck_ms = if let Some(ts_mutex) = &state.ts {
         let ts_errors = {
             let mut ts = ts_mutex.lock().unwrap();
-            let _ = ts.reload_disk_files(&dirty.present, &dirty.deleted);
+            let _ = ts.reload_disk_files(disk_sync_present, disk_sync_deleted);
             match ts.check_in_memory(
                 &ts_overrides,
                 &generated_overrides,
-                &dirty.deleted,
+                ts_deleted,
                 &impact.typecheck_cone,
             ) {
                 Ok(errs) => errs,
@@ -2118,9 +2310,9 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
         ts_t0.elapsed().as_secs_f64() * 1000.0
     };
 
-    // 6. Run affected suites
+    // 5. Run affected suites
     let spec_t0 = Instant::now();
-    let spec_res = slot.run_specs(&invalidated, &impact.affected_specs);
+    let spec_res = slot.run_specs(invalidated, &impact.affected_specs);
     let specs_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
 
     let outcome = match spec_res {
@@ -2154,41 +2346,53 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
         verified_stages.push("tests:all".to_string());
     }
 
-    // 7. Compute exact working-tree TreeSHA and stamp receipts on `(tree_sha, lockfile_sha)`
+    // 6. Compute TreeSHA (when not already known from staged index) and stamp stage receipts
     let git_t0 = Instant::now();
-    let tree_sha = {
-        let _guard = state.promote_lock.lock().unwrap();
-        match compute_sandbox_tree_sha(
-            &state.git_paths,
-            &slot.repo_dir,
-            &slot.slot_dir,
-            &dirty.present,
-            &dirty.deleted,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                return fail_apply(
-                    "git_tree",
-                    vec![e],
-                    slot_used,
-                    lint_ms,
-                    typecheck_ms,
-                    specs_ms,
-                    total_t0,
-                );
+    let tree_sha = match known_tree_sha {
+        Some(sha) => sha,
+        None => {
+            let _guard = state.promote_lock.lock().unwrap();
+            match compute_sandbox_tree_sha(
+                &state.git_paths,
+                &slot.repo_dir,
+                &slot.slot_dir,
+                changed_present,
+                changed_deleted,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    return fail_apply(
+                        "git_tree",
+                        vec![e],
+                        slot_used,
+                        lint_ms,
+                        typecheck_ms,
+                        specs_ms,
+                        total_t0,
+                    );
+                }
             }
         }
     };
 
+    let all_present_existed = changed_present.iter().all(|rel| repo_root.join(rel).is_file());
     {
         let db = state.db.lock().unwrap();
         let _ = db.record_stage_receipts(
             &tree_sha,
-            &lockfile_sha,
+            lockfile_sha,
             &verified_stages,
             impact.affected_specs.len(),
         );
-        let _ = index_repository(repo_root, &db);
+        if changed_deleted.is_empty() && all_present_existed && !impact.run_all_suites {
+            let updated_rels: Vec<String> = changed_present
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect();
+            let _ = update_files_in_graph(repo_root, &db, &updated_rels);
+        } else {
+            let _ = index_repository(repo_root, &db);
+        }
     }
 
     let git_receipt_ms = git_t0.elapsed().as_secs_f64() * 1000.0;

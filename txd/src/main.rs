@@ -116,7 +116,8 @@ fn try_main() -> Result<(), String> {
             }
         }
         "verify" => {
-            let ok = cli_dx::run_verify_cli(&git_paths, has_flag(&args[2..], "--json"))?;
+            let staged = has_flag(&args[2..], "--staged");
+            let ok = cli_dx::run_verify_cli(&git_paths, staged, has_flag(&args[2..], "--json"))?;
             if !ok {
                 std::process::exit(2);
             }
@@ -263,7 +264,7 @@ fn print_usage() {
 Usage:
   txd init            [--mcp] [--cursor] [--claude] [--codex] [--hooks] [--write] [--repo <dir>]
   txd doctor          [--json] [--repo <dir>]
-  txd verify          [--json] [--repo <dir>]
+  txd verify          [--staged] [--json] [--repo <dir>]
   txd status          [--json] [--repo <dir>]
   txd daemon          [--repo <dir>] [--slots <N>]
   txd prepare         <path>... [--repo <dir>]

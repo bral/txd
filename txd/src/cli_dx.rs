@@ -239,12 +239,21 @@ pub fn upsert_codex_config(codex_path: &Path, exe: &Path) -> Result<CodexWriteOu
 
 const TXD_STAGE_GUARD_HELPER: &str = r#"# txd:stage-guard
 TXD_BIN="${TXD_BIN:-$(command -v txd 2>/dev/null || true)}"
+[ -z "$TXD_BIN" ] && [ -x "$HOME/.local/bin/txd" ] && TXD_BIN="$HOME/.local/bin/txd"
 STAGED_TREE_SHA="$(git write-tree 2>/dev/null || true)"
+TXD_AUTO_VERIFIED="${TXD_SKIP_AUTO_VERIFY:-0}"
 txd_stage_verified() {
   if [ -n "${TXD_TREE_SHA:-}" ] && [ "$TXD_TREE_SHA" = "$STAGED_TREE_SHA" ]; then
     case ",${TXD_VERIFIED_STAGES:-}," in *",$1,"*) return 0 ;; esac
   fi
-  [ -n "$TXD_BIN" ] && [ -n "$STAGED_TREE_SHA" ] && "$TXD_BIN" check-receipt "$STAGED_TREE_SHA" --stage "$1"
+  [ -n "$TXD_BIN" ] && [ -n "$STAGED_TREE_SHA" ] || return 1
+  "$TXD_BIN" check-receipt "$STAGED_TREE_SHA" --stage "$1" && return 0
+  if [ "$TXD_AUTO_VERIFIED" = "0" ]; then
+    TXD_AUTO_VERIFIED=1
+    "$TXD_BIN" verify --staged || exit $?
+    "$TXD_BIN" check-receipt "$STAGED_TREE_SHA" --stage "$1" && return 0
+  fi
+  return 1
 }"#;
 
 fn hook_is_wired(content: &str) -> bool {
@@ -301,10 +310,11 @@ pub fn wire_hooks(git_paths: &GitPaths) -> Result<HookWriteOutcome, String> {
     if husky_pre_commit.is_file() {
         let content = fs::read_to_string(&husky_pre_commit)
             .map_err(|e| format!("failed to read {}: {e}", husky_pre_commit.display()))?;
-        if content.contains("# txd:stage-guard") {
+        if content.contains("# txd:stage-guard") && content.contains("verify --staged") {
             return Ok(HookWriteOutcome::AlreadyWired(husky_pre_commit));
         }
-        let updated = inject_txd_stage_guard(&content);
+        let cleaned = strip_existing_stage_guard_helper(&content);
+        let updated = inject_txd_stage_guard(&cleaned);
         atomic_write_text(&husky_pre_commit, &updated)?;
         let _ = fs::set_permissions(&husky_pre_commit, fs::Permissions::from_mode(0o755));
         return Ok(HookWriteOutcome::InjectedHusky(husky_pre_commit));
@@ -363,13 +373,17 @@ pub fn inject_txd_stage_guard(content: &str) -> String {
 
     let mut block_depth: usize = 0;
     let mut in_continuation = false;
+    let body = &lines[insert_idx..];
+    let mut idx = 0usize;
 
-    for raw in &lines[insert_idx..] {
+    while idx < body.len() {
+        let raw = body[idx];
         let trimmed = raw.trim();
 
         if in_continuation {
-            out.push((*raw).to_string());
+            out.push(raw.to_string());
             in_continuation = trimmed.ends_with('\\');
+            idx += 1;
             continue;
         }
 
@@ -378,12 +392,27 @@ pub fn inject_txd_stage_guard(content: &str) -> String {
         // Decrement depth before inspecting closing keywords so nested blocks stay untouched.
         if is_block_closer(trimmed) {
             block_depth = block_depth.saturating_sub(1);
-            out.push((*raw).to_string());
+            out.push(raw.to_string());
             in_continuation = starts_continuation;
+            idx += 1;
             continue;
         }
 
         let opens_block = is_block_opener(trimmed);
+
+        // Rewrite simple single-stage `if [ -n "$STAGED_..." ]; then <linter/test> fi` blocks
+        if block_depth == 0 && opens_block && !starts_continuation {
+            if let Some((stage, end_idx)) = single_stage_if_block(body, idx) {
+                let indent: String = raw.chars().take_while(|c| c.is_whitespace()).collect();
+                let cond = trimmed.strip_suffix("; then").unwrap().trim_end();
+                out.push(format!("{indent}{cond} && ! txd_stage_verified \"{stage}\"; then"));
+                for inner in &body[idx + 1..=end_idx] {
+                    out.push((*inner).to_string());
+                }
+                idx = end_idx + 1;
+                continue;
+            }
+        }
 
         if block_depth == 0 && !opens_block && !starts_continuation {
             if let Some(stage) = classify_hook_command(trimmed) {
@@ -391,20 +420,89 @@ pub fn inject_txd_stage_guard(content: &str) -> String {
                 out.push(format!("{indent}if ! txd_stage_verified \"{stage}\"; then"));
                 out.push(format!("{indent}  {trimmed}"));
                 out.push(format!("{indent}fi"));
+                idx += 1;
                 continue;
             }
         }
 
-        out.push((*raw).to_string());
+        out.push(raw.to_string());
         if opens_block && !is_inline_closed_block(trimmed) {
             block_depth += 1;
         }
         in_continuation = starts_continuation;
+        idx += 1;
     }
 
     let mut joined = out.join("\n");
     joined.push('\n');
     joined
+}
+
+fn strip_existing_stage_guard_helper(content: &str) -> String {
+    if !content.contains("# txd:stage-guard") {
+        return content.to_string();
+    }
+    let mut out = Vec::new();
+    let mut skipping = false;
+    let mut skip_blank_after = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t == "# txd:stage-guard" {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if t == "}" {
+                skipping = false;
+                skip_blank_after = true;
+            }
+            continue;
+        }
+        if skip_blank_after {
+            skip_blank_after = false;
+            if t.is_empty() {
+                continue;
+            }
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+fn single_stage_if_block(lines: &[&str], start: usize) -> Option<(&'static str, usize)> {
+    let head = lines[start].trim();
+    if !head.starts_with("if ")
+        || !head.ends_with("; then")
+        || head.contains("txd_stage_verified")
+        || is_protected_hook_line(&head.to_ascii_lowercase())
+    {
+        return None;
+    }
+    let mut stage: Option<&'static str> = None;
+    for (offset, raw) in lines[start + 1..].iter().enumerate() {
+        let end_idx = start + 1 + offset;
+        let t = raw.trim();
+        if t == "fi" {
+            return stage.map(|s| (s, end_idx));
+        }
+        if t.is_empty() || t.starts_with('#') || t.starts_with("echo ") || t.starts_with("printf ") {
+            continue;
+        }
+        if is_block_opener(t)
+            || is_block_closer(t)
+            || t.starts_with("elif ")
+            || t.starts_with("else")
+            || t.ends_with('\\')
+        {
+            return None;
+        }
+        let s = classify_hook_command(t)?;
+        if stage.is_some_and(|prev| prev != s) {
+            return None;
+        }
+        stage = Some(s);
+    }
+    None
 }
 
 fn is_block_opener(trimmed: &str) -> bool {
@@ -426,6 +524,25 @@ fn is_inline_closed_block(trimmed: &str) -> bool {
 
 fn is_block_closer(trimmed: &str) -> bool {
     trimmed == "fi" || trimmed == "done" || trimmed == "esac" || trimmed == "}"
+}
+
+fn is_protected_hook_line(lower: &str) -> bool {
+    const PROTECTED_TOKENS: &[&str] = &[
+        "gitleaks",
+        "squawk",
+        "branch",
+        "secret",
+        "trufflehog",
+        "test:db",
+        "test:e2e",
+        "review-hook",
+        "invariant",
+        "migrate",
+        "audit",
+        "has_stage",
+        "txd_stage_verified",
+    ];
+    PROTECTED_TOKENS.iter().any(|tok| lower.contains(tok))
 }
 
 fn classify_hook_command(trimmed: &str) -> Option<&'static str> {
@@ -450,22 +567,7 @@ fn classify_hook_command(trimmed: &str) -> Option<&'static str> {
 
     let lower = trimmed.to_ascii_lowercase();
     // Never wrap security, secret scanning, migration linting, branch protection, DB, or review gates.
-    const PROTECTED_TOKENS: &[&str] = &[
-        "gitleaks",
-        "squawk",
-        "branch",
-        "secret",
-        "trufflehog",
-        "test:db",
-        "test:e2e",
-        "review-hook",
-        "invariant",
-        "migrate",
-        "audit",
-        "has_stage",
-        "txd_stage_verified",
-    ];
-    if PROTECTED_TOKENS.iter().any(|tok| lower.contains(tok)) {
+    if is_protected_hook_line(&lower) {
         return None;
     }
 
@@ -1175,8 +1277,24 @@ fn read_indexed_spec_counts(graph_db: &Path) -> (usize, usize) {
 // `txd verify`
 // ============================================================================
 
-pub fn run_verify_cli(git_paths: &GitPaths, as_json: bool) -> Result<bool, String> {
-    let resp = send_request(&git_paths.worktree_root, &DaemonRequest::VerifyWorktree)?;
+pub fn run_verify_cli(git_paths: &GitPaths, staged: bool, as_json: bool) -> Result<bool, String> {
+    let req = if staged {
+        let index_file = std::env::var_os("GIT_INDEX_FILE").map(|raw| {
+            let p = PathBuf::from(raw);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| git_paths.worktree_root.clone())
+                    .join(p)
+            };
+            abs.to_string_lossy().into_owned()
+        });
+        DaemonRequest::VerifyStaged { index_file }
+    } else {
+        DaemonRequest::VerifyWorktree
+    };
+    let resp = send_request(&git_paths.worktree_root, &req)?;
     let ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
 
     if as_json {
@@ -1184,12 +1302,13 @@ pub fn run_verify_cli(git_paths: &GitPaths, as_json: bool) -> Result<bool, Strin
         return Ok(ok);
     }
 
+    let label = if staged { "Staged index" } else { "Worktree" };
     if ok {
-        println!("✔ Worktree verified");
+        println!("✔ {label} verified");
     } else if resp.get("unsupported").and_then(|v| v.as_bool()) == Some(true) {
-        println!("⚠ Worktree verify unsupported by running daemon");
+        println!("⚠ {label} verify unsupported by running daemon");
     } else {
-        println!("✖ Worktree verification failed");
+        println!("✖ {label} verification failed");
     }
 
     if let Some(stages) = resp.get("verified_stages").and_then(|v| v.as_array()) {
@@ -1810,8 +1929,12 @@ mod tests {
 
 gitleaks protect --staged
 squawk migrations/*.sql
+if [ -n "$STAGED_TSX" ]; then
+  echo "Checking components..."
+  # shellcheck disable=SC2086
+  npx eslint $STAGED_TSX
+fi
 npx @biomejs/biome check src
-npx eslint src/app.tsx
 bun run typecheck
 bun scripts/run-tests.ts --changed
 bun run test:db
@@ -1819,18 +1942,19 @@ bun run test:db
         let injected = inject_txd_stage_guard(raw);
         assert!(injected.contains("# txd:stage-guard"));
         assert!(injected.contains("txd_stage_verified()"));
+        assert!(injected.contains("\"$TXD_BIN\" verify --staged || exit $?"));
 
         // Protected safety gates remain bare, unwrapped commands
         assert!(injected.contains("\ngitleaks protect --staged\n"));
         assert!(injected.contains("\nsquawk migrations/*.sql\n"));
         assert!(injected.contains("\nbun run test:db\n"));
 
-        // Lint, typecheck, and affected tests are stage-guarded
+        // Conditional staged linter `if` block + top-level lint, typecheck, and affected tests are stage-guarded
         assert!(injected.contains(
-            "if ! txd_stage_verified \"biome-check\"; then\n  npx @biomejs/biome check src\nfi"
+            "if [ -n \"$STAGED_TSX\" ] && ! txd_stage_verified \"eslint\"; then"
         ));
         assert!(injected.contains(
-            "if ! txd_stage_verified \"eslint\"; then\n  npx eslint src/app.tsx\nfi"
+            "if ! txd_stage_verified \"biome-check\"; then\n  npx @biomejs/biome check src\nfi"
         ));
         assert!(injected.contains(
             "if ! txd_stage_verified \"typecheck\"; then\n  bun run typecheck\nfi"
@@ -1838,6 +1962,10 @@ bun run test:db
         assert!(injected.contains(
             "if ! txd_stage_verified \"tests:affected\"; then\n  bun scripts/run-tests.ts --changed\nfi"
         ));
+
+        // Idempotent when re-injected after stripping legacy helper
+        let re_injected = inject_txd_stage_guard(&strip_existing_stage_guard_helper(&injected));
+        assert_eq!(re_injected, injected);
     }
 
     #[test]

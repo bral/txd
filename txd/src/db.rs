@@ -470,15 +470,15 @@ impl StateDb {
             .prepare(
                 "SELECT
                      COALESCE(SUM(CASE WHEN op = 'prepare' THEN 1 ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN op IN ('apply', 'apply_dry_run', 'verify_worktree') THEN 1 ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN op IN ('apply', 'apply_dry_run', 'verify_worktree') AND ok = 1 THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN op IN ('apply', 'apply_dry_run', 'verify_worktree', 'verify_staged') THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN op IN ('apply', 'apply_dry_run', 'verify_worktree', 'verify_staged') AND ok = 1 THEN 1 ELSE 0 END), 0),
                      COALESCE(SUM(CASE
                          WHEN ok = 0
                           AND stage_failed IS NOT NULL
-                          AND stage_failed NOT IN ('specs', 'specs_runner', 'git_branch', 'git_tree', 'promote', 'slot_stage', 'git_status', 'spec_graph')
+                          AND stage_failed NOT IN ('specs', 'specs_runner', 'git_branch', 'git_tree', 'promote', 'slot_stage', 'git_status', 'git_index', 'spec_graph')
                          THEN 1 ELSE 0
                      END), 0),
-                     COALESCE(AVG(CASE WHEN op IN ('apply', 'apply_dry_run', 'verify_worktree') THEN elapsed_ms END), 0.0),
+                     COALESCE(AVG(CASE WHEN op IN ('apply', 'apply_dry_run', 'verify_worktree', 'verify_staged') THEN elapsed_ms END), 0.0),
                      COALESCE(SUM(elapsed_ms), 0.0),
                      COALESCE(SUM(estimated_saved_ms), 0.0)
                  FROM tx_metrics",

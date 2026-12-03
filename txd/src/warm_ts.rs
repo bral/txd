@@ -199,13 +199,6 @@ impl WarmTsServer {
             }));
         }
 
-        if !closed_before.is_empty() {
-            self.request("updateOpen", json!({ "closedFiles": closed_before }))?;
-        }
-        if !open_files.is_empty() {
-            self.request("updateOpen", json!({ "openFiles": open_files }))?;
-        }
-
         let mut check_targets: Vec<(String, String)> = written_overrides
             .iter()
             .filter_map(|(r, _)| {
@@ -240,6 +233,17 @@ impl WarmTsServer {
                     abs_path.to_string_lossy().to_string(),
                 ));
             }
+        }
+
+        if check_targets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if !closed_before.is_empty() {
+            self.request("updateOpen", json!({ "closedFiles": closed_before }))?;
+        }
+        if !open_files.is_empty() {
+            self.request("updateOpen", json!({ "openFiles": open_files }))?;
         }
 
         let mut batch_calls: Vec<(&str, Value)> = Vec::with_capacity(check_targets.len() * 2);
