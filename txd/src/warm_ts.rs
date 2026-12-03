@@ -20,6 +20,8 @@ pub struct WarmTsServer {
     repo_root: PathBuf,
     scopes: Vec<TsconfigScope>,
     workspace_only_typecheck: bool,
+    anchor_files: BTreeSet<String>,
+    disk_sync_cache: BTreeMap<PathBuf, Option<(u128, u64)>>,
     child: Child,
     stdin: ChildStdin,
     reader: BufReader<ChildStdout>,
@@ -64,32 +66,34 @@ impl WarmTsServer {
             repo_root: repo_root.to_path_buf(),
             scopes,
             workspace_only_typecheck,
+            anchor_files: BTreeSet::new(),
+            disk_sync_cache: BTreeMap::new(),
             child,
             stdin,
             reader: BufReader::new(stdout),
             seq: 0,
         };
 
-        // Pre-warm ONE seed file per workspace `tsconfig.json` (e.g. `apps/web/tsconfig.json` for
-        // React/DOM + `.react-router/types`, `server/tsconfig.json` for `@cloudflare/workers-types`,
-        // `packages/*/tsconfig.json`, and root `tsconfig.json`).
-        let seeds = discover_seed_files_per_tsconfig(repo_root);
+        // Keep ONE anchor file per workspace `tsconfig.json` permanently open so `tsserver`
+        // never garbage-collects `ConfiguredProject`s + `TypeChecker`s between transactions.
+        let seeds = discover_seed_files_per_tsconfig(repo_root, workspace_only_typecheck);
         if !seeds.is_empty() {
-            let open_args: Vec<Value> = seeds
-                .iter()
-                .map(|p| {
-                    json!({
-                        "file": p.to_string_lossy(),
-                        "scriptKindName": script_kind_for_path(p)
-                    })
-                })
-                .collect();
-            let close_args: Vec<String> = seeds
-                .iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect();
+            let mut open_args = Vec::with_capacity(seeds.len());
+            let mut warm_calls = Vec::with_capacity(seeds.len());
+            for p in &seeds {
+                let abs_s = p.to_string_lossy().to_string();
+                srv.anchor_files.insert(abs_s.clone());
+                open_args.push(json!({
+                    "file": abs_s,
+                    "scriptKindName": script_kind_for_path(p)
+                }));
+                warm_calls.push((
+                    "semanticDiagnosticsSync",
+                    json!({ "file": p.to_string_lossy() }),
+                ));
+            }
             let _ = srv.request("updateOpen", json!({ "openFiles": open_args }));
-            let _ = srv.request("updateOpen", json!({ "closedFiles": close_args }));
+            let _ = srv.request_batch(&warm_calls);
         }
 
         Ok(srv)
@@ -139,6 +143,7 @@ impl WarmTsServer {
         let mut closed_before = Vec::new();
         let mut open_files = Vec::new();
         let mut overridden_set = BTreeSet::new();
+        let mut transient_abs = Vec::new();
 
         for (rel, content) in written_overrides {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
@@ -149,6 +154,7 @@ impl WarmTsServer {
             let abs_path = self.repo_root.join(rel);
             let abs = abs_path.to_string_lossy().to_string();
             closed_before.push(abs.clone());
+            transient_abs.push(abs.clone());
             open_files.push(json!({
                 "file": abs,
                 "fileContent": content,
@@ -158,7 +164,6 @@ impl WarmTsServer {
 
         // Open generated codegen outputs (e.g. .react-router/types, .next/types) for module
         // resolution without running syntactic/semantic diagnostics directly on generated boilerplate.
-        let mut opened_generated = Vec::new();
         for (rel, content) in generated_overrides {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
             if overridden_set.contains(&rel_s) || !self.is_included_in_nearest_tsconfig(&rel_s) {
@@ -168,7 +173,7 @@ impl WarmTsServer {
             let abs_path = self.repo_root.join(rel);
             let abs = abs_path.to_string_lossy().to_string();
             closed_before.push(abs.clone());
-            opened_generated.push(abs.clone());
+            transient_abs.push(abs.clone());
             open_files.push(json!({
                 "file": abs,
                 "fileContent": content,
@@ -177,7 +182,6 @@ impl WarmTsServer {
         }
 
         // Shadow deleted files as non-module buffers so broken imports fail semanticDiagnosticsSync
-        let mut shadowed_deletes = Vec::new();
         for del_rel in deleted_rel_paths {
             let rel_s = del_rel.to_string_lossy().replace('\\', "/");
             if overridden_set.contains(&rel_s) {
@@ -187,31 +191,12 @@ impl WarmTsServer {
             let abs_path = self.repo_root.join(del_rel);
             let abs = abs_path.to_string_lossy().to_string();
             closed_before.push(abs.clone());
-            shadowed_deletes.push(abs.clone());
+            transient_abs.push(abs.clone());
             open_files.push(json!({
                 "file": abs,
                 "fileContent": "// deleted by txd transaction\n",
                 "scriptKindName": script_kind_for_path(&abs_path)
             }));
-        }
-
-        let mut opened_dependents = Vec::new();
-        for dep_rel in extra_check_rel_paths {
-            if overridden_set.contains(dep_rel)
-                || is_generated_type_path(dep_rel)
-                || !self.is_included_in_nearest_tsconfig(dep_rel)
-            {
-                continue;
-            }
-            let abs_path = self.repo_root.join(dep_rel);
-            if abs_path.is_file() {
-                let abs = abs_path.to_string_lossy().to_string();
-                opened_dependents.push((dep_rel.clone(), abs.clone()));
-                open_files.push(json!({
-                    "file": abs,
-                    "scriptKindName": script_kind_for_path(&abs_path)
-                }));
-            }
         }
 
         if !closed_before.is_empty() {
@@ -238,74 +223,214 @@ impl WarmTsServer {
                 }
             })
             .collect();
-        check_targets.extend(opened_dependents);
 
-        let mut diagnostics = Vec::new();
-        for (rel_display, abs) in &check_targets {
-            for cmd in ["syntacticDiagnosticsSync", "semanticDiagnosticsSync"] {
-                let resp = self.request(cmd, json!({ "file": abs }))?;
-                if let Some(arr) = resp.get("body").and_then(|b| b.as_array()) {
-                    for d in arr {
-                        let line = d["start"]["line"].as_u64().unwrap_or(0);
-                        let code = d["code"].as_u64().unwrap_or(0);
-                        let text = d["text"].as_str().unwrap_or("type error");
-                        diagnostics.push(format!("{rel_display}:{line} [TS{code}] {text}"));
-                    }
-                }
+        // Query unmodified dependent callers directly inside the warm `ConfiguredProject` without
+        // opening/closing them (avoiding double `ts.Program` graph rebuilds).
+        for dep_rel in extra_check_rel_paths {
+            if overridden_set.contains(dep_rel)
+                || is_generated_type_path(dep_rel)
+                || !self.is_included_in_nearest_tsconfig(dep_rel)
+            {
+                continue;
+            }
+            let abs_path = self.repo_root.join(dep_rel);
+            if abs_path.is_file() {
+                check_targets.push((
+                    dep_rel.clone(),
+                    abs_path.to_string_lossy().to_string(),
+                ));
             }
         }
 
-        let mut all_closed: Vec<String> = check_targets.into_iter().map(|(_, abs)| abs).collect();
-        all_closed.extend(opened_generated);
-        all_closed.extend(shadowed_deletes);
-        if !all_closed.is_empty() {
-            let _ = self.request("updateOpen", json!({ "closedFiles": all_closed }));
+        let mut batch_calls: Vec<(&str, Value)> = Vec::with_capacity(check_targets.len() * 2);
+        for (_, abs) in &check_targets {
+            batch_calls.push(("syntacticDiagnosticsSync", json!({ "file": abs })));
+            batch_calls.push(("semanticDiagnosticsSync", json!({ "file": abs })));
         }
+
+        let responses = self.request_batch(&batch_calls)?;
+        let mut diagnostics = Vec::new();
+        let mut fallback_unopened: Vec<(String, String)> = Vec::new();
+
+        for (idx, (rel_display, abs)) in check_targets.iter().enumerate() {
+            let syn_resp = &responses[idx * 2];
+            let sem_resp = &responses[idx * 2 + 1];
+            if syn_resp["success"] == json!(false) || sem_resp["success"] == json!(false) {
+                fallback_unopened.push((rel_display.clone(), abs.clone()));
+                continue;
+            }
+            for resp in [syn_resp, sem_resp] {
+                collect_diag_lines(rel_display, resp, &mut diagnostics);
+            }
+        }
+
+        // Fallback for unusual `tsconfig.json` setups (e.g. `"files": []`) where unopened files
+        // have no owning `ConfiguredProject` until explicitly opened.
+        if !fallback_unopened.is_empty() {
+            let fb_open: Vec<Value> = fallback_unopened
+                .iter()
+                .map(|(_, abs)| {
+                    json!({
+                        "file": abs,
+                        "scriptKindName": script_kind_for_path(Path::new(abs))
+                    })
+                })
+                .collect();
+            self.request("updateOpen", json!({ "openFiles": fb_open }))?;
+            let mut fb_calls = Vec::with_capacity(fallback_unopened.len() * 2);
+            for (_, abs) in &fallback_unopened {
+                fb_calls.push(("syntacticDiagnosticsSync", json!({ "file": abs })));
+                fb_calls.push(("semanticDiagnosticsSync", json!({ "file": abs })));
+            }
+            if let Ok(fb_resps) = self.request_batch(&fb_calls) {
+                for (idx, (rel_display, _)) in fallback_unopened.iter().enumerate() {
+                    collect_diag_lines(rel_display, &fb_resps[idx * 2], &mut diagnostics);
+                    collect_diag_lines(rel_display, &fb_resps[idx * 2 + 1], &mut diagnostics);
+                }
+            }
+            for (_, abs) in fallback_unopened {
+                transient_abs.push(abs);
+            }
+        }
+
+        self.restore_transient_files(&transient_abs);
 
         Ok(diagnostics)
     }
 
+    fn restore_transient_files(&mut self, transient_abs: &[String]) {
+        if transient_abs.is_empty() {
+            return;
+        }
+        let mut unique_close = Vec::new();
+        let mut restore_anchors = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for abs in transient_abs {
+            if !seen.insert(abs.clone()) {
+                continue;
+            }
+            unique_close.push(abs.clone());
+            if self.anchor_files.contains(abs) {
+                let p = Path::new(abs);
+                if p.is_file() {
+                    restore_anchors.push(json!({
+                        "file": abs,
+                        "scriptKindName": script_kind_for_path(p)
+                    }));
+                } else {
+                    self.anchor_files.remove(abs);
+                }
+            }
+        }
+
+        if !unique_close.is_empty() {
+            let _ = self.request("updateOpen", json!({ "closedFiles": unique_close }));
+        }
+        if !restore_anchors.is_empty() {
+            let _ = self.request("updateOpen", json!({ "openFiles": restore_anchors }));
+        }
+    }
+
+    /// Synchronizes on-disk file changes into `tsserver` ONLY for paths whose `(mtime_ns, len)`
+    /// changed since the last sync—avoiding redundant `ConfiguredProject` rebuilds across unrelated edits.
     pub fn reload_disk_files(
         &mut self,
         written_rel: &[PathBuf],
         deleted_rel: &[PathBuf],
     ) -> Result<(), String> {
+        let mut to_close = Vec::new();
+        let mut to_open = Vec::new();
+        let mut post_close = Vec::new();
+        let mut restore_anchors = Vec::new();
+
         for rel in written_rel {
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if !self.is_included_in_nearest_tsconfig(&rel_s) {
+                continue;
+            }
             let abs = self.repo_root.join(rel);
+            let stamp = file_stamp(&abs);
+            if self.disk_sync_cache.get(rel) == Some(&stamp) {
+                continue;
+            }
             if let Ok(content) = fs::read_to_string(&abs) {
                 let abs_s = abs.to_string_lossy().to_string();
                 let kind = script_kind_for_path(&abs);
-                let _ = self.request("updateOpen", json!({ "closedFiles": [&abs_s] }));
-                let _ = self.request(
-                    "updateOpen",
-                    json!({ "openFiles": [{ "file": &abs_s, "fileContent": content, "scriptKindName": kind }] }),
-                );
-                let _ = self.request("updateOpen", json!({ "closedFiles": [&abs_s] }));
+                to_close.push(abs_s.clone());
+                to_open.push(json!({
+                    "file": &abs_s,
+                    "fileContent": content,
+                    "scriptKindName": kind
+                }));
+                post_close.push(abs_s.clone());
+                if self.anchor_files.contains(&abs_s) {
+                    restore_anchors.push(json!({
+                        "file": abs_s,
+                        "scriptKindName": kind
+                    }));
+                }
+                self.disk_sync_cache.insert(rel.clone(), stamp);
             }
         }
+
         for rel in deleted_rel {
+            if self.disk_sync_cache.get(rel) == Some(&None) {
+                continue;
+            }
             let abs_s = self.repo_root.join(rel).to_string_lossy().to_string();
-            let _ = self.request("updateOpen", json!({ "closedFiles": [abs_s] }));
+            to_close.push(abs_s.clone());
+            self.anchor_files.remove(&abs_s);
+            self.disk_sync_cache.insert(rel.clone(), None);
+        }
+
+        if !to_close.is_empty() {
+            let _ = self.request("updateOpen", json!({ "closedFiles": to_close }));
+        }
+        if !to_open.is_empty() {
+            let _ = self.request("updateOpen", json!({ "openFiles": to_open }));
+        }
+        if !post_close.is_empty() {
+            let _ = self.request("updateOpen", json!({ "closedFiles": post_close }));
+        }
+        if !restore_anchors.is_empty() {
+            let _ = self.request("updateOpen", json!({ "openFiles": restore_anchors }));
         }
         Ok(())
     }
 
     fn request(&mut self, command: &str, arguments: Value) -> Result<Value, String> {
-        self.seq += 1;
-        let target_seq = self.seq;
-        let payload = json!({
-            "seq": target_seq,
-            "type": "request",
-            "command": command,
-            "arguments": arguments
-        });
-        writeln!(self.stdin, "{payload}").map_err(|e| format!("tsserver write error: {e}"))?;
+        let mut res = self.request_batch(&[(command, arguments)])?;
+        Ok(res.pop().unwrap_or(Value::Null))
+    }
+
+    /// Pipelines multiple JSON-RPC commands into `tsserver` stdin with a single flush, collecting
+    /// responses in matching call order.
+    fn request_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Value>, String> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let first_seq = self.seq + 1;
+        for (command, arguments) in calls {
+            self.seq += 1;
+            let payload = json!({
+                "seq": self.seq,
+                "type": "request",
+                "command": command,
+                "arguments": arguments
+            });
+            writeln!(self.stdin, "{payload}").map_err(|e| format!("tsserver write error: {e}"))?;
+        }
         self.stdin
             .flush()
             .map_err(|e| format!("tsserver flush error: {e}"))?;
 
+        let last_seq = self.seq;
+        let expected = calls.len();
+        let mut collected: BTreeMap<u64, Value> = BTreeMap::new();
         let mut line = String::new();
-        loop {
+
+        while collected.len() < expected {
             line.clear();
             let n = self
                 .reader
@@ -317,13 +442,45 @@ impl WarmTsServer {
             let trimmed = line.trim();
             if trimmed.starts_with('{') {
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    if val["type"] == "response" && val["request_seq"].as_u64() == Some(target_seq) {
-                        return Ok(val);
+                    if val["type"] == "response" {
+                        if let Some(rseq) = val["request_seq"].as_u64() {
+                            if rseq >= first_seq && rseq <= last_seq {
+                                collected.insert(rseq, val);
+                            }
+                        }
                     }
                 }
             }
         }
+
+        let mut ordered = Vec::with_capacity(expected);
+        for s in first_seq..=last_seq {
+            ordered.push(collected.remove(&s).unwrap_or(Value::Null));
+        }
+        Ok(ordered)
     }
+}
+
+fn collect_diag_lines(rel_display: &str, resp: &Value, out: &mut Vec<String>) {
+    if let Some(arr) = resp.get("body").and_then(|b| b.as_array()) {
+        for d in arr {
+            let line = d["start"]["line"].as_u64().unwrap_or(0);
+            let code = d["code"].as_u64().unwrap_or(0);
+            let text = d["text"].as_str().unwrap_or("type error");
+            out.push(format!("{rel_display}:{line} [TS{code}] {text}"));
+        }
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((mtime, meta.len()))
 }
 
 fn is_generated_type_path(rel: &str) -> bool {
@@ -406,13 +563,15 @@ fn is_workspace_filtered_typecheck(repo_root: &Path) -> bool {
 
 fn tsconfig_dirs_for_repo(repo_root: &Path) -> Vec<PathBuf> {
     let mut cfg_dirs = Vec::new();
-    if repo_root.join("tsconfig.json").is_file() {
-        cfg_dirs.push(repo_root.to_path_buf());
-    }
+    // Put deeper workspace `tsconfig.json`s BEFORE root `tsconfig.json` so `tsserver` binds
+    // sub-workspace files to their own `tsconfig.json` (e.g. `apps/web/tsconfig.json`) first.
     for pkg in discover_workspace_packages(repo_root) {
         if pkg.join("tsconfig.json").is_file() && !cfg_dirs.contains(&pkg) {
             cfg_dirs.push(pkg);
         }
+    }
+    if repo_root.join("tsconfig.json").is_file() && !cfg_dirs.contains(&repo_root.to_path_buf()) {
+        cfg_dirs.push(repo_root.to_path_buf());
     }
     cfg_dirs
 }
@@ -580,9 +739,15 @@ fn find_tsserver_js(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn discover_seed_files_per_tsconfig(repo_root: &Path) -> Vec<PathBuf> {
+fn discover_seed_files_per_tsconfig(
+    repo_root: &Path,
+    workspace_only_typecheck: bool,
+) -> Vec<PathBuf> {
     let mut seeds = Vec::new();
     for dir in tsconfig_dirs_for_repo(repo_root) {
+        if workspace_only_typecheck && dir == repo_root {
+            continue;
+        }
         if let Some(seed) = walk_for_first_ts(&dir, repo_root) {
             if !seeds.contains(&seed) {
                 seeds.push(seed);
@@ -593,11 +758,19 @@ fn discover_seed_files_per_tsconfig(repo_root: &Path) -> Vec<PathBuf> {
 }
 
 fn walk_for_first_ts(dir: &Path, repo_root: &Path) -> Option<PathBuf> {
+    walk_for_first_ts_matching(dir, repo_root, &|_| true)
+}
+
+pub(crate) fn walk_for_first_ts_matching(
+    dir: &Path,
+    repo_root: &Path,
+    accept: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     // Prefer `src/` or `app/` first so we open a real configured-project source file (not excluded `tests/`)
     for preferred in ["src", "app"] {
         let sub = dir.join(preferred);
         if sub.is_dir() {
-            if let Some(found) = walk_ts_inner(&sub) {
+            if let Some(found) = walk_ts_inner(&sub, accept) {
                 return Some(found);
             }
         }
@@ -605,15 +778,15 @@ fn walk_for_first_ts(dir: &Path, repo_root: &Path) -> Option<PathBuf> {
     if dir == repo_root {
         let sub = dir.join("scripts");
         if sub.is_dir() {
-            if let Some(found) = walk_ts_inner(&sub) {
+            if let Some(found) = walk_ts_inner(&sub, accept) {
                 return Some(found);
             }
         }
     }
-    walk_ts_inner(dir)
+    walk_ts_inner(dir, accept)
 }
 
-fn walk_ts_inner(dir: &Path) -> Option<PathBuf> {
+fn walk_ts_inner(dir: &Path, accept: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
@@ -626,10 +799,13 @@ fn walk_ts_inner(dir: &Path) -> Option<PathBuf> {
             continue;
         }
         if p.is_dir() {
-            if let Some(found) = walk_ts_inner(&p) {
+            if let Some(found) = walk_ts_inner(&p, accept) {
                 return Some(found);
             }
-        } else if (name.ends_with(".ts") || name.ends_with(".tsx")) && !name.ends_with(".d.ts") {
+        } else if (name.ends_with(".ts") || name.ends_with(".tsx"))
+            && !name.ends_with(".d.ts")
+            && accept(&p)
+        {
             return Some(p);
         }
     }

@@ -95,11 +95,31 @@ impl StateDb {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn insert_import_edge(&self, importer: &str, imported: &str) -> Result<(), String> {
+        self.insert_import_edge_kind(importer, imported, false, false)
+    }
+
+    pub fn insert_import_edge_kind(
+        &self,
+        importer: &str,
+        imported: &str,
+        is_type_only: bool,
+        is_reexport: bool,
+    ) -> Result<(), String> {
         self.graph
             .execute(
-                "INSERT OR IGNORE INTO import_edges (importer_path, imported_path) VALUES (?1, ?2)",
-                params![importer, imported],
+                "INSERT INTO import_edges (importer_path, imported_path, is_type_only, is_reexport)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(importer_path, imported_path) DO UPDATE SET
+                     is_type_only = MIN(import_edges.is_type_only, excluded.is_type_only),
+                     is_reexport  = MAX(import_edges.is_reexport, excluded.is_reexport)",
+                params![
+                    importer,
+                    imported,
+                    if is_type_only { 1i64 } else { 0i64 },
+                    if is_reexport { 1i64 } else { 0i64 }
+                ],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -142,46 +162,79 @@ impl StateDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    /// Computes transitive reverse-import cone (BFS) for `seed_paths` (including deleted targets!).
+    /// Computes transitive reverse-import cone (BFS) for `seed_paths` (including deleted targets!):
+    /// - `specs` follows ONLY runtime edges (`is_type_only = 0`) so erased `import type { Env }`
+    ///   edges on app-root hubs (`server/src/index.ts`) never pull in unrelated runtime test suites.
+    /// - `sources` and `typecheck_cone` follow `is_type_only = 1` edges from `seed_paths` and their
+    ///   barrel `is_reexport = 1` closure, plus all `is_type_only = 0` edges transitively.
+    ///   `typecheck_cone` retains test files in `type_visited` so `tsserver` checks type-only test importers.
     pub fn transitive_dependents(
         &self,
         seed_paths: &[String],
-    ) -> Result<(Vec<String>, Vec<String>), String> {
-        let mut visited = std::collections::BTreeSet::new();
-        let mut queue = std::collections::VecDeque::new();
-        for p in seed_paths {
-            if visited.insert(p.clone()) {
-                queue.push_back(p.clone());
-            }
-        }
-
-        let mut stmt = self
+    ) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
+        let mut runtime_visited: std::collections::BTreeSet<String> =
+            seed_paths.iter().cloned().collect();
+        let mut rt_stmt = self
             .graph
-            .prepare("SELECT importer_path FROM import_edges WHERE imported_path = ?1")
+            .prepare(
+                "SELECT importer_path FROM import_edges
+                 WHERE imported_path = ?1 AND is_type_only = 0",
+            )
+            .map_err(|e| e.to_string())?;
+        let rt_seeds: Vec<String> = runtime_visited.iter().cloned().collect();
+        expand_importers_bfs(&mut rt_stmt, &mut runtime_visited, rt_seeds)?;
+
+        // Compute `reexport_closure` of `seed_paths` (`export * from` / `export { ... } from` / `export type`)
+        let mut reexport_closure: std::collections::BTreeSet<String> =
+            seed_paths.iter().cloned().collect();
+        let mut re_stmt = self
+            .graph
+            .prepare(
+                "SELECT importer_path FROM import_edges
+                 WHERE imported_path = ?1 AND is_reexport = 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let re_seeds: Vec<String> = reexport_closure.iter().cloned().collect();
+        expand_importers_bfs(&mut re_stmt, &mut reexport_closure, re_seeds)?;
+
+        // Step across `is_type_only = 1` edges ONLY from `reexport_closure`, then `is_type_only = 0` after.
+        let mut type_visited = runtime_visited.clone();
+        let mut post_seeds = Vec::new();
+        let mut ty_stmt = self
+            .graph
+            .prepare(
+                "SELECT importer_path FROM import_edges
+                 WHERE imported_path = ?1 AND is_type_only = 1",
+            )
             .map_err(|e| e.to_string())?;
 
-        while let Some(cur) = queue.pop_front() {
-            let rows = stmt
-                .query_map(params![cur], |r| r.get::<_, String>(0))
+        for origin in &reexport_closure {
+            if type_visited.insert(origin.clone()) {
+                post_seeds.push(origin.clone());
+            }
+            let rows = ty_stmt
+                .query_map(params![origin], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;
             for row in rows {
-                let dep = row.map_err(|e| e.to_string())?;
-                if visited.insert(dep.clone()) {
-                    queue.push_back(dep);
+                let imp = row.map_err(|e| e.to_string())?;
+                if type_visited.insert(imp.clone()) {
+                    post_seeds.push(imp);
                 }
             }
         }
+        expand_importers_bfs(&mut rt_stmt, &mut type_visited, post_seeds)?;
 
-        let mut sources = Vec::new();
-        let mut specs = Vec::new();
-        for path in visited {
-            if is_test_file_path(&path) {
-                specs.push(path);
-            } else {
-                sources.push(path);
-            }
-        }
-        Ok((sources, specs))
+        let sources: Vec<String> = type_visited
+            .iter()
+            .filter(|p| !is_test_file_path(p))
+            .cloned()
+            .collect();
+        let specs: Vec<String> = runtime_visited
+            .into_iter()
+            .filter(|p| is_test_file_path(p))
+            .collect();
+        let typecheck_cone: Vec<String> = type_visited.into_iter().collect();
+        Ok((sources, specs, typecheck_cone))
     }
 
     pub fn exports_for_file(&self, file_path: &str) -> Result<Vec<(String, String)>, String> {
@@ -455,6 +508,8 @@ fn init_graph_schema(conn: &Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS import_edges (
              importer_path TEXT NOT NULL,
              imported_path TEXT NOT NULL,
+             is_type_only  INTEGER NOT NULL DEFAULT 0,
+             is_reexport   INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (importer_path, imported_path)
          );
          CREATE INDEX IF NOT EXISTS idx_import_imported ON import_edges(imported_path);
@@ -473,7 +528,16 @@ fn init_graph_schema(conn: &Connection) -> Result<(), String> {
              PRIMARY KEY (spec_path, test_title)
          );",
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    let _ = conn.execute(
+        "ALTER TABLE import_edges ADD COLUMN is_type_only INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE import_edges ADD COLUMN is_reexport INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    Ok(())
 }
 
 fn init_shared_schema(conn: &Connection) -> Result<(), String> {
@@ -525,6 +589,26 @@ pub fn is_test_file_path(path: &str) -> bool {
         || path.ends_with(".isolated.ts")
         || path.starts_with("__tests__/")
         || path.contains("/__tests__/")
+}
+
+fn expand_importers_bfs(
+    stmt: &mut rusqlite::Statement<'_>,
+    visited: &mut std::collections::BTreeSet<String>,
+    seeds: Vec<String>,
+) -> Result<(), String> {
+    let mut queue: std::collections::VecDeque<String> = seeds.into_iter().collect();
+    while let Some(cur) = queue.pop_front() {
+        let rows = stmt
+            .query_map(params![cur], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let dep = row.map_err(|e| e.to_string())?;
+            if visited.insert(dep.clone()) {
+                queue.push_back(dep);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn now_ms() -> u64 {
@@ -599,13 +683,13 @@ mod tests {
         // `src/a.ts` outgoing edges & exports cleared, `src/b.ts` edges & exports intact
         assert!(db.exports_for_file("src/a.ts").unwrap().is_empty());
         assert_eq!(db.exports_for_file("src/b.ts").unwrap().len(), 1);
-        let (deps_shared, _) = db
+        let (deps_shared, _, _) = db
             .transitive_dependents(&["src/shared.ts".to_string()])
             .unwrap();
         assert!(deps_shared.contains(&"src/b.ts".to_string()));
         assert!(!deps_shared.contains(&"src/a.ts".to_string()));
         // Inbound edge from `src/b.ts` -> `src/a.ts` preserved (only `importer_path = ?1` deleted)
-        let (deps_a, _) = db.transitive_dependents(&["src/a.ts".to_string()]).unwrap();
+        let (deps_a, _, _) = db.transitive_dependents(&["src/a.ts".to_string()]).unwrap();
         assert!(deps_a.contains(&"src/b.ts".to_string()));
 
         db.clear_file_graph_entries("tests/a.spec.ts").unwrap();
@@ -647,5 +731,58 @@ mod tests {
         assert!((summary.avg_apply_ms - 100.0).abs() < 1e-6);
         assert!((summary.total_elapsed_ms - 510.0).abs() < 1e-6);
         assert!((summary.total_estimated_saved_ms - 11440.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_type_only_edges_do_not_leak_across_non_edited_app_hub() {
+        let db = open_in_memory_db();
+        // preview-image.ts -> packs.ts -> index.ts (runtime)
+        db.insert_import_edge_kind("server/routes/packs.ts", "server/lib/preview.ts", false, false)
+            .unwrap();
+        db.insert_import_edge_kind("server/index.ts", "server/routes/packs.ts", false, false)
+            .unwrap();
+        db.insert_import_edge_kind("server/tests/packs.isolated.ts", "server/routes/packs.ts", false, false)
+            .unwrap();
+
+        // Unrelated route & test only do `import type { Env } from '../index'`
+        db.insert_import_edge_kind("server/routes/admin.ts", "server/index.ts", true, false)
+            .unwrap();
+        db.insert_import_edge_kind("server/tests/admin.isolated.ts", "server/routes/admin.ts", false, false)
+            .unwrap();
+        db.insert_import_edge_kind("server/tests/jwt.isolated.ts", "server/index.ts", true, false)
+            .unwrap();
+
+        // 1. Editing preview.ts reaches packs + index + packs.isolated, NOT admin or jwt!
+        let (srcs, specs, tc_cone) = db
+            .transitive_dependents(&["server/lib/preview.ts".to_string()])
+            .unwrap();
+        assert_eq!(
+            srcs,
+            vec![
+                "server/index.ts",
+                "server/lib/preview.ts",
+                "server/routes/packs.ts"
+            ]
+        );
+        assert_eq!(specs, vec!["server/tests/packs.isolated.ts"]);
+        assert!(!tc_cone.contains(&"server/tests/jwt.isolated.ts".to_string()));
+
+        // 2. Editing server/index.ts directly checks `import type { Env }` consumers (including test files!) in `typecheck_cone`, without running `jwt.isolated.ts` at runtime!
+        let (idx_srcs, idx_specs, idx_tc_cone) = db
+            .transitive_dependents(&["server/index.ts".to_string()])
+            .unwrap();
+        assert!(idx_srcs.contains(&"server/routes/admin.ts".to_string()));
+        assert!(idx_specs.is_empty());
+        assert!(idx_tc_cone.contains(&"server/tests/jwt.isolated.ts".to_string()));
+
+        // 3. Barrel re-exports (`packages/core/index.ts` re-exporting `packages/core/types.ts`) propagate `import type`!
+        db.insert_import_edge_kind("packages/core/index.ts", "packages/core/types.ts", true, true)
+            .unwrap();
+        db.insert_import_edge_kind("apps/web/card.tsx", "packages/core/index.ts", true, false)
+            .unwrap();
+        let (type_srcs, _, _) = db
+            .transitive_dependents(&["packages/core/types.ts".to_string()])
+            .unwrap();
+        assert!(type_srcs.contains(&"apps/web/card.tsx".to_string()));
     }
 }

@@ -7,9 +7,10 @@ use crate::git_tree::{
 };
 use crate::invariants::{InvariantEngine, InvariantGuidance};
 use crate::spec_index::{
-    RunnerKind, WorkspaceTestMeta, compute_impact_plan, detect_test_runner_kind,
-    discover_workspace_meta, index_repository, update_files_in_graph,
+    RunnerKind, WorkspaceTestMeta, compute_impact_plan, compute_impact_plan_with_untracked,
+    detect_test_runner_kind, discover_workspace_meta, index_repository, update_files_in_graph,
 };
+use crate::warm_lint::{WarmLintWorker, resolve_fast_biome_bin};
 use crate::warm_ts::{WarmTsServer, maybe_run_route_typegen, run_configured_codegen};
 use crate::warm_vitest::{RunnerOptions, SlotPool};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -187,6 +188,7 @@ pub struct DaemonState {
     pub lockfile_sha: Mutex<String>,
     pub fingerprint: Mutex<RepoFingerprint>,
     pub ts: Option<Mutex<WarmTsServer>>,
+    pub warm_lint: Option<Mutex<WarmLintWorker>>,
     pub slots: SlotPool,
     pub slot_count: usize,
     pub fmt_sem: CountingSemaphore,
@@ -444,6 +446,10 @@ pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), 
     let slots_root = slots_root_for_repo(repo_root);
     let ts_root = repo_root.to_path_buf();
     let ts_handle = std::thread::spawn(move || WarmTsServer::try_spawn_and_warm(&ts_root));
+    let lint_root = repo_root.to_path_buf();
+    let lint_matcher = eslint_matcher.clone();
+    let lint_handle =
+        std::thread::spawn(move || WarmLintWorker::try_spawn(&lint_root, lint_matcher.as_ref()));
     let slots = SlotPool::new_with_options(
         repo_root,
         &slots_root,
@@ -454,6 +460,11 @@ pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), 
     let ts = ts_handle
         .join()
         .map_err(|_| "tsserver warm thread panicked".to_string())?
+        .map(Mutex::new);
+    let warm_lint = lint_handle
+        .join()
+        .ok()
+        .flatten()
         .map(Mutex::new);
     let has_ts = ts.is_some();
 
@@ -468,6 +479,7 @@ pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), 
         lockfile_sha: Mutex::new(lockfile_sha),
         fingerprint: Mutex::new(fingerprint),
         ts,
+        warm_lint,
         slots,
         slot_count,
         fmt_sem: CountingSemaphore::new(8),
@@ -1435,6 +1447,13 @@ fn execute_apply_inner(
     let mut slot = state.slots.acquire();
     let slot_used = slot.slot_id;
 
+    let mut pre_edit_disk_texts: BTreeMap<String, String> = BTreeMap::new();
+    for (rel_str, _) in &written_strings {
+        if let Ok(orig) = fs::read_to_string(repo_root.join(rel_str)) {
+            pre_edit_disk_texts.insert(rel_str.clone(), orig);
+        }
+    }
+
     let initial_written_paths: Vec<(PathBuf, String)> = written_strings
         .iter()
         .map(|(p, c)| (PathBuf::from(p), c.clone()))
@@ -1492,7 +1511,10 @@ fn execute_apply_inner(
     let mut generated_overrides: Vec<(PathBuf, String)> = Vec::new();
     let mut generated_rel_paths: Vec<PathBuf> = Vec::new();
     match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
-        Ok(gen_files) => {
+        Ok(mut gen_files) => {
+            gen_files.retain(|(rel, text)| {
+                fs::read_to_string(repo_root.join(rel)).ok().as_deref() != Some(text.as_str())
+            });
             let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
             slot.track_generated_paths(&paths);
             generated_rel_paths.extend(paths);
@@ -1547,8 +1569,51 @@ fn execute_apply_inner(
     });
 
     let typecheck_ms = if let Some(ts_mutex) = &state.ts {
-        let mut check_cone = impact.affected_sources.clone();
-        check_cone.extend(impact.affected_specs.clone());
+        // Fast path: when no files were deleted/generated, every edited file already existed on disk,
+        // and `ts.transpileDeclaration` proves zero isolated-declaration diagnostics + identical `.d.ts`
+        // output before and after, downstream importers cannot change diagnostics—check edited files only.
+        let can_skip_caller_cone = deleted_rel_paths.is_empty()
+            && generated_overrides.is_empty()
+            && !ts_overrides.is_empty()
+            && state.warm_lint.as_ref().is_some_and(|wl_mutex| {
+                let mut pairs: Vec<(String, &str, &str)> = Vec::with_capacity(ts_overrides.len());
+                for (rel_pb, new_code) in &ts_overrides {
+                    let rel_s = rel_pb.to_string_lossy().replace('\\', "/");
+                    if rel_s.ends_with(".d.ts") {
+                        return false;
+                    }
+                    if rel_s.ends_with(".ts") || rel_s.ends_with(".tsx") {
+                        let Some(old_code) = pre_edit_disk_texts.get(&rel_s) else {
+                            return false;
+                        };
+                        pairs.push((rel_s, old_code.as_str(), new_code.as_str()));
+                    } else if rel_s.ends_with(".js")
+                        || rel_s.ends_with(".jsx")
+                        || rel_s.ends_with(".mjs")
+                        || rel_s.ends_with(".cjs")
+                    {
+                        return false;
+                    }
+                }
+                if pairs.is_empty() {
+                    return false;
+                }
+                let ref_triples: Vec<(&str, &str, &str)> = pairs
+                    .iter()
+                    .map(|(p, o, n)| (p.as_str(), *o, *n))
+                    .collect();
+                wl_mutex
+                    .lock()
+                    .map(|mut wl| wl.declarations_unchanged(&ref_triples))
+                    .unwrap_or(false)
+            });
+
+        let check_cone: &[String] = if can_skip_caller_cone {
+            &[]
+        } else {
+            &impact.typecheck_cone
+        };
+
         let ts_errors = {
             let mut ts = ts_mutex.lock().unwrap();
             if let Some(ld) = &live_dirty {
@@ -1560,7 +1625,7 @@ fn execute_apply_inner(
                 &ts_overrides,
                 &generated_overrides,
                 &deleted_rel_paths,
-                &check_cone,
+                check_cone,
             ) {
                 Ok(errs) => errs,
                 Err(e) => vec![e],
@@ -1932,12 +1997,12 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
     }
 
     // 2. Compute impact plan BEFORE re-indexing so deleted files pull in importers
-    let mut impact = match state
-        .db
-        .lock()
-        .unwrap()
-        .pipe_impact(&state.ws_meta, &all_seed_paths)
-    {
+    let mut impact = match compute_impact_plan_with_untracked(
+        &state.db.lock().unwrap(),
+        &state.ws_meta,
+        &all_seed_paths,
+        &dirty.untracked,
+    ) {
         Ok(plan) => plan,
         Err(e) => return fail_apply("spec_graph", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
     };
@@ -1982,7 +2047,10 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
         .collect();
     let mut generated_overrides: Vec<(PathBuf, String)> = Vec::new();
     match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
-        Ok(gen_files) => {
+        Ok(mut gen_files) => {
+            gen_files.retain(|(rel, text)| {
+                fs::read_to_string(repo_root.join(rel)).ok().as_deref() != Some(text.as_str())
+            });
             let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
             slot.track_generated_paths(&paths);
             generated_overrides.extend(gen_files);
@@ -2019,8 +2087,6 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
     }
 
     let typecheck_ms = if let Some(ts_mutex) = &state.ts {
-        let mut check_cone = impact.affected_sources.clone();
-        check_cone.extend(impact.affected_specs.clone());
         let ts_errors = {
             let mut ts = ts_mutex.lock().unwrap();
             let _ = ts.reload_disk_files(&dirty.present, &dirty.deleted);
@@ -2028,7 +2094,7 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
                 &ts_overrides,
                 &generated_overrides,
                 &dirty.deleted,
-                &check_cone,
+                &impact.typecheck_cone,
             ) {
                 Ok(errs) => errs,
                 Err(e) => vec![e],
@@ -2321,20 +2387,42 @@ fn run_slot_linters_and_formatters(
     verified_stages: &mut Vec<String>,
 ) -> Result<(), (&'static str, String)> {
     let _permit = state.fmt_sem.acquire();
-    run_linters_with_config(
+    run_linters_with_warm_worker(
         slot_repo,
         &state.repo_cfg.lint,
         state.eslint_matcher.as_ref(),
+        state.warm_lint.as_ref(),
         files,
         check_only,
         verified_stages,
     )
 }
 
+#[cfg(test)]
 fn run_linters_with_config(
     slot_repo: &Path,
     lint_cfg: &LintConfig,
     eslint_matcher: Option<&GlobSet>,
+    files: &[(String, String)],
+    check_only: bool,
+    verified_stages: &mut Vec<String>,
+) -> Result<(), (&'static str, String)> {
+    run_linters_with_warm_worker(
+        slot_repo,
+        lint_cfg,
+        eslint_matcher,
+        None,
+        files,
+        check_only,
+        verified_stages,
+    )
+}
+
+fn run_linters_with_warm_worker(
+    slot_repo: &Path,
+    lint_cfg: &LintConfig,
+    eslint_matcher: Option<&GlobSet>,
+    warm_lint: Option<&Mutex<WarmLintWorker>>,
     files: &[(String, String)],
     check_only: bool,
     verified_stages: &mut Vec<String>,
@@ -2370,8 +2458,56 @@ fn run_linters_with_config(
     }
 
     if let Some(matcher) = eslint_matcher {
-        if let Err(err) = run_scoped_eslint_on_slot(slot_repo, matcher, files) {
-            return Err(("eslint", err));
+        let matched: Vec<(&str, &str)> = files
+            .iter()
+            .filter(|(p, _)| matcher.is_match(p))
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+
+        if !matched.is_empty() {
+            let touches_eslint_cfg = files.iter().any(|(p, _)| {
+                let name = Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p);
+                name == "package.json"
+                    || name.starts_with("eslint.config.")
+                    || name.starts_with(".eslintrc")
+            });
+            let mut handled_in_mem = false;
+            if !touches_eslint_cfg {
+                if let Some(wl_mutex) = warm_lint {
+                    let owned_disk: Vec<String>;
+                    let refs: Option<Vec<(&str, &str)>> = if check_only {
+                        Some(matched.clone())
+                    } else {
+                        owned_disk = matched
+                            .iter()
+                            .filter_map(|(rel, _)| fs::read_to_string(slot_repo.join(rel)).ok())
+                            .collect();
+                        (owned_disk.len() == matched.len()).then(|| {
+                            matched
+                                .iter()
+                                .zip(owned_disk.iter())
+                                .map(|((rel, _), code)| (*rel, code.as_str()))
+                                .collect()
+                        })
+                    };
+                    if let Some(ref_slice) = refs {
+                        if let Ok(mut wl) = wl_mutex.lock() {
+                            if let Some(outcome) = wl.lint_eslint_in_memory(&ref_slice) {
+                                handled_in_mem = true;
+                                if let Err(err) = outcome {
+                                    return Err(("eslint", err));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !handled_in_mem {
+                if let Err(err) = run_scoped_eslint_on_slot(slot_repo, matcher, files) {
+                    return Err(("eslint", err));
+                }
+            }
         }
         verified_stages.push("eslint".to_string());
     }
@@ -2401,12 +2537,7 @@ fn run_biome_on_slot(
         return Ok(());
     }
 
-    let local_biome = slot_repo.join("node_modules/.bin/biome");
-    let biome_bin = if local_biome.is_file() {
-        local_biome
-    } else {
-        PathBuf::from("biome")
-    };
+    let biome_bin = resolve_fast_biome_bin(slot_repo);
 
     let mut cmd = Command::new(biome_bin);
     cmd.current_dir(slot_repo);

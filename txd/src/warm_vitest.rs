@@ -204,6 +204,27 @@ impl SlotWorker {
         }
 
         let repo_dir = slot_dir.join("repo");
+        if repo_dir.exists() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let trash = slot_dir.join(format!("repo.stale.{nanos}"));
+            if fs::rename(&repo_dir, &trash).is_err() {
+                fs::remove_dir_all(&repo_dir)
+                    .map_err(|e| format!("failed to clear stale slot {slot_id}: {e}"))?;
+            }
+        }
+        let sweep_dir = slot_dir.clone();
+        std::thread::spawn(move || {
+            if let Ok(entries) = fs::read_dir(&sweep_dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with("repo.stale.") {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        });
         clone_path_cow(live_repo, &repo_dir)
             .map_err(|e| format!("CoW clone failed for slot {slot_id}: {e}"))?;
 
@@ -886,12 +907,15 @@ fn run_bun_specs(
         });
     }
 
-    // Run isolated & workspace jobs in bounded parallel chunks of 6 so each isolated suite gets a
-    // 100% fresh process (zero WASM mock leakage) without overloading laptop cores!
+    // Run isolated & workspace jobs in bounded parallel chunks scaled to host cores so each
+    // isolated suite gets a 100% fresh process (zero WASM mock leakage) without thrashing RAM.
     let mut failures = Vec::new();
     let mut passed_runs = 0usize;
+    let max_parallel = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(6, 12))
+        .unwrap_or(8);
 
-    for chunk in jobs.chunks(6) {
+    for chunk in jobs.chunks(max_parallel) {
         let mut handles = Vec::new();
         for job in chunk.iter().cloned() {
             handles.push(std::thread::spawn(move || {

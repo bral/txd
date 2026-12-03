@@ -75,6 +75,7 @@ impl GitPaths {
 pub struct DirtyWorktreePaths {
     pub present: Vec<PathBuf>,
     pub deleted: Vec<PathBuf>,
+    pub untracked: std::collections::BTreeSet<String>,
 }
 
 /// Lists all staged, unstaged, untracked (non-ignored), renamed, and deleted paths in `worktree_root`
@@ -94,14 +95,19 @@ pub fn list_worktree_dirty_paths(git_paths: &GitPaths) -> Result<DirtyWorktreePa
     }
 
     let mut candidates = std::collections::BTreeSet::new();
+    let mut untracked = std::collections::BTreeSet::new();
     let mut iter = out.stdout.split(|&b| b == 0);
     while let Some(entry) = iter.next() {
         if entry.len() < 4 {
             continue;
         }
         let x = entry[0];
+        let y = entry[1];
         let path_str = String::from_utf8_lossy(&entry[3..]).into_owned();
         if !path_str.is_empty() {
+            if x == b'?' && y == b'?' {
+                untracked.insert(path_str.replace('\\', "/"));
+            }
             candidates.insert(path_str);
         }
         if x == b'R' || x == b'C' {
@@ -113,7 +119,11 @@ pub fn list_worktree_dirty_paths(git_paths: &GitPaths) -> Result<DirtyWorktreePa
         }
     }
 
-    let mut dirty = DirtyWorktreePaths::default();
+    let mut dirty = DirtyWorktreePaths {
+        present: Vec::new(),
+        deleted: Vec::new(),
+        untracked,
+    };
     for rel_s in candidates {
         let rel = PathBuf::from(&rel_s);
         let full = git_paths.worktree_root.join(&rel);

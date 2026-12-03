@@ -461,11 +461,105 @@ fn infer_workspace_affects(repo_root: &Path) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-fn compile_spec_regex() -> Regex {
-    Regex::new(
-        r#"(?m)(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bmock\.module\s*\(\s*|\b(?:vi|jest)\.(?:doM|m)ock\s*\(\s*|^\s*import\s+)['"]([^'"]+)['"]"#,
-    )
-    .unwrap()
+struct ImportMatchers {
+    from_stmt_re: Regex,
+    dynamic_re: Regex,
+}
+
+fn compile_import_matchers() -> ImportMatchers {
+    ImportMatchers {
+        from_stmt_re: Regex::new(
+            r#"(?ms)^\s*(import|export)\s+(?:(type\b)\s*)?(\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^{}]*\}|[A-Za-z_$][\w$]*(?:\s*,\s*(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^{}]*\}))?)\s*from\s*['"]([^'"]+)['"]"#,
+        )
+        .unwrap(),
+        dynamic_re: Regex::new(
+            r#"(?m)(?:^\s*import\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bmock\.module\s*\(\s*|\b(?:vi|jest)\.(?:doM|m)ock\s*\(\s*)['"]([^'"]+)['"]"#,
+        )
+        .unwrap(),
+    }
+}
+
+fn strip_code_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            } else if c == q {
+                quote = None;
+            }
+        } else if matches!(c, '\'' | '"' | '`') {
+            quote = Some(c);
+            out.push(c);
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if nc == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(nc) = chars.next() {
+                if nc == '\n' {
+                    out.push('\n');
+                } else if nc == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_inline_type_specifier_item(item: &str) -> bool {
+    let toks: Vec<&str> = item.split_whitespace().collect();
+    toks.len() >= 2 && toks[0] == "type" && !(toks.len() == 3 && toks[1] == "as")
+}
+
+/// Returns `(specifier, is_type_only, is_reexport)` for every import/re-export/mock in `src`.
+fn extract_import_occurrences(src: &str, matchers: &ImportMatchers) -> Vec<(String, bool, bool)> {
+    let clean = strip_code_comments(src);
+    let mut out = Vec::new();
+
+    for cap in matchers.from_stmt_re.captures_iter(&clean) {
+        let kw = &cap[1];
+        let has_top_type = cap.get(2).is_some();
+        let clause = cap[3].trim();
+        let spec = cap[4].to_string();
+
+        let is_reexport = kw == "export";
+        let is_type_only = if has_top_type {
+            true
+        } else if clause.starts_with('{') && clause.ends_with('}') {
+            let inner = &clause[1..clause.len() - 1];
+            let items: Vec<&str> = inner
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            !items.is_empty() && items.iter().all(|it| is_inline_type_specifier_item(it))
+        } else {
+            false
+        };
+
+        out.push((spec, is_type_only, is_reexport));
+    }
+
+    for cap in matchers.dynamic_re.captures_iter(&clean) {
+        out.push((cap[1].to_string(), false, false));
+    }
+
+    out
 }
 
 /// Indexes all TypeScript/JavaScript source & test files (`*.{ts,tsx,js,jsx,mjs}`), resolving
@@ -484,7 +578,7 @@ pub fn index_repository(repo_root: &Path, db: &StateDb) -> Result<(usize, usize)
 
     let alias_rules = load_tsconfig_aliases(repo_root);
     let pkg_exports = load_workspace_package_exports(repo_root);
-    let spec_re = compile_spec_regex();
+    let matchers = compile_import_matchers();
 
     let mut edge_count = 0usize;
     let mut spec_count = 0usize;
@@ -498,7 +592,7 @@ pub fn index_repository(repo_root: &Path, db: &StateDb) -> Result<(usize, usize)
             &file_set,
             &alias_rules,
             &pkg_exports,
-            &spec_re,
+            &matchers,
         )?;
         edge_count += edges;
         spec_count += specs;
@@ -526,7 +620,7 @@ pub fn update_files_in_graph(
 
     let alias_rules = load_tsconfig_aliases(repo_root);
     let pkg_exports = load_workspace_package_exports(repo_root);
-    let spec_re = compile_spec_regex();
+    let matchers = compile_import_matchers();
 
     for raw_rel in updated_rel_paths {
         let rel_str = raw_rel.replace('\\', "/");
@@ -541,7 +635,7 @@ pub fn update_files_in_graph(
             &file_set,
             &alias_rules,
             &pkg_exports,
-            &spec_re,
+            &matchers,
         )?;
     }
     Ok(())
@@ -554,7 +648,7 @@ fn index_single_file(
     file_set: &BTreeSet<String>,
     alias_rules: &[PathAliasRule],
     pkg_exports: &BTreeMap<String, (String, BTreeMap<String, String>)>,
-    spec_re: &Regex,
+    matchers: &ImportMatchers,
 ) -> Result<(usize, usize), String> {
     let abs = repo_root.join(rel_str);
     let content = match fs::read_to_string(&abs) {
@@ -565,13 +659,12 @@ fn index_single_file(
     let mut edge_count = 0usize;
     let mut spec_count = 0usize;
 
-    for cap in spec_re.captures_iter(&content) {
-        let spec = &cap[1];
+    for (spec, is_type_only, is_reexport) in extract_import_occurrences(&content, matchers) {
         if let Some(resolved) =
-            resolve_specifier(rel_str, spec, file_set, alias_rules, pkg_exports)
+            resolve_specifier(rel_str, &spec, file_set, alias_rules, pkg_exports)
         {
             if resolved != rel_str {
-                db.insert_import_edge(rel_str, &resolved)?;
+                db.insert_import_edge_kind(rel_str, &resolved, is_type_only, is_reexport)?;
                 edge_count += 1;
             }
         }
@@ -603,6 +696,7 @@ pub struct ImpactPlan {
     pub run_all_suites: bool,
     pub affected_sources: Vec<String>,
     pub affected_specs: Vec<String>,
+    pub typecheck_cone: Vec<String>,
 }
 
 /// Computes exact affected sources + test suites for a set of modified/deleted paths,
@@ -612,6 +706,15 @@ pub fn compute_impact_plan(
     db: &StateDb,
     meta: &WorkspaceTestMeta,
     touched_paths: &[String],
+) -> Result<ImpactPlan, String> {
+    compute_impact_plan_with_untracked(db, meta, touched_paths, &BTreeSet::new())
+}
+
+pub fn compute_impact_plan_with_untracked(
+    db: &StateDb,
+    meta: &WorkspaceTestMeta,
+    touched_paths: &[String],
+    untracked_paths: &BTreeSet<String>,
 ) -> Result<ImpactPlan, String> {
     let mut run_all = false;
     let mut code_seeds = Vec::new();
@@ -637,7 +740,12 @@ pub fn compute_impact_plan(
             .cloned();
 
         if !meta.package_affects.is_empty() && matched_pkg.is_none() {
-            // File outside known packages in a multi-package workspace (e.g. root lockfile/migrations/hooks)
+            // Untracked non-code/non-config scratch files outside packages (e.g. `s.sh`, `.planning/*`)
+            // cannot be imported by tracked suites and must not force a 200+ suite run.
+            if untracked_paths.contains(file) && !is_indexable_code_file(file) {
+                continue;
+            }
+            // Tracked file outside known packages in a multi-package workspace (e.g. lockfile/migrations/hooks)
             if !file.starts_with("src/") && !file.starts_with("tests/") {
                 run_all = true;
                 break;
@@ -657,14 +765,17 @@ pub fn compute_impact_plan(
 
     if run_all {
         let all_specs = db.all_indexed_specs()?;
+        let mut typecheck_cone: BTreeSet<String> = code_seeds.iter().cloned().collect();
+        typecheck_cone.extend(all_specs.iter().cloned());
         return Ok(ImpactPlan {
             run_all_suites: true,
             affected_sources: code_seeds,
             affected_specs: all_specs,
+            typecheck_cone: typecheck_cone.into_iter().collect(),
         });
     }
 
-    let (raw_sources, mut specs_vec) = db.transitive_dependents(&code_seeds)?;
+    let (raw_sources, mut specs_vec, raw_tc_cone) = db.transitive_dependents(&code_seeds)?;
     let mut affected_sources = Vec::new();
     for s in raw_sources {
         if is_spec_or_test_file(&s) {
@@ -674,6 +785,7 @@ pub fn compute_impact_plan(
         }
     }
     let mut spec_set: BTreeSet<String> = specs_vec.drain(..).collect();
+    let mut tc_set: BTreeSet<String> = raw_tc_cone.into_iter().collect();
 
     if !non_code_packages.is_empty() {
         for sp in db.all_indexed_specs()? {
@@ -681,6 +793,7 @@ pub fn compute_impact_plan(
                 .iter()
                 .any(|pkg| sp.starts_with(&format!("{pkg}/")))
             {
+                tc_set.insert(sp.clone());
                 spec_set.insert(sp);
             }
         }
@@ -690,6 +803,7 @@ pub fn compute_impact_plan(
         run_all_suites: false,
         affected_sources,
         affected_specs: spec_set.into_iter().collect(),
+        typecheck_cone: tc_set.into_iter().collect(),
     })
 }
 
@@ -1489,6 +1603,100 @@ test("checks helper", () => {
             detect_test_runner_kind(repo, &cfg),
             RunnerKind::Custom("npm run test:unit -- {specs}".to_string())
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifies_type_only_and_reexport_specifiers_without_semicolons() {
+        let matchers = compile_import_matchers();
+        let src = r#"
+import './polyfill'
+// import { fake } from './commented'
+export interface Dummy {
+  id: string
+}
+import type { Env } from '../index'
+import {
+  type CardConfig,
+  type Suit as CardSuit,
+} from '@sovereign-decks/card-core'
+import { type OnlyType, realFn } from './mixed'
+export * from './barrel-all'
+export type { PublicType } from './barrel-type'
+mock.module('../src/lib/jwt', () => ({}))
+"#;
+        let occ = extract_import_occurrences(src, &matchers);
+        assert!(occ.contains(&("./polyfill".to_string(), false, false)));
+        assert!(!occ.iter().any(|(s, _, _)| s == "./commented"));
+        assert!(occ.contains(&("../index".to_string(), true, false)));
+        assert!(occ.contains(&("@sovereign-decks/card-core".to_string(), true, false)));
+        assert!(occ.contains(&("./mixed".to_string(), false, false)));
+        assert!(occ.contains(&("./barrel-all".to_string(), false, true)));
+        assert!(occ.contains(&("./barrel-type".to_string(), true, true)));
+        assert!(occ.contains(&("../src/lib/jwt".to_string(), false, false)));
+
+        // Non-ASCII UTF-8 escapes and unclosed trailing quotes never panic or swallow earlier imports
+        let utf8_src = "import { a } from './utf8-ok'\nconst suit = \"\\♠—\"; const broken = \"\\♠";
+        let utf8_occ = extract_import_occurrences(utf8_src, &matchers);
+        assert_eq!(utf8_occ, vec![("./utf8-ok".to_string(), false, false)]);
+    }
+
+    #[test]
+    fn untracked_root_scratch_file_does_not_trigger_all_suites() {
+        let (root, gp) = make_temp_repo("untracked_scratch");
+        let repo = &gp.worktree_root;
+        fs::create_dir_all(repo.join("apps/web/src")).unwrap();
+        fs::write(
+            repo.join("package.json"),
+            r#"{"workspaces":["apps/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("apps/web/package.json"),
+            r#"{"name":"@demo/web"}"#,
+        )
+        .unwrap();
+        fs::write(repo.join("apps/web/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(
+            repo.join("apps/web/src/a.test.ts"),
+            "import { a } from './a';\nit('ok', () => expect(a).toBe(1));\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join("server/tests")).unwrap();
+        fs::write(repo.join("server/package.json"), r#"{"name":"@demo/server"}"#).unwrap();
+        fs::write(
+            repo.join("server/tests/other.test.ts"),
+            "it('other', () => expect(1).toBe(1));\n",
+        )
+        .unwrap();
+
+        let db = StateDb::open(&gp).unwrap();
+        index_repository(repo, &db).unwrap();
+        let meta = discover_workspace_meta(repo);
+
+        let mut untracked = BTreeSet::new();
+        untracked.insert("s.sh".to_string());
+
+        let plan = compute_impact_plan_with_untracked(
+            &db,
+            &meta,
+            &["apps/web/src/a.ts".to_string(), "s.sh".to_string()],
+            &untracked,
+        )
+        .unwrap();
+        assert!(!plan.run_all_suites);
+        assert_eq!(plan.affected_specs, vec!["apps/web/src/a.test.ts"]);
+
+        // Tracked root non-package file still triggers `run_all_suites`
+        let tracked_plan = compute_impact_plan_with_untracked(
+            &db,
+            &meta,
+            &["apps/web/src/a.ts".to_string(), "bun.lock".to_string()],
+            &untracked,
+        )
+        .unwrap();
+        assert!(tracked_plan.run_all_suites);
 
         let _ = fs::remove_dir_all(&root);
     }

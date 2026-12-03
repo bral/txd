@@ -9,6 +9,7 @@ mod invariants;
 mod mcp;
 mod spec_index;
 mod swarm;
+mod warm_lint;
 mod warm_ts;
 mod warm_vitest;
 

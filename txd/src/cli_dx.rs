@@ -241,7 +241,9 @@ const TXD_STAGE_GUARD_HELPER: &str = r#"# txd:stage-guard
 TXD_BIN="${TXD_BIN:-$(command -v txd 2>/dev/null || true)}"
 STAGED_TREE_SHA="$(git write-tree 2>/dev/null || true)"
 txd_stage_verified() {
-  case ",${TXD_VERIFIED_STAGES:-}," in *",$1,"*) return 0 ;; esac
+  if [ -n "${TXD_TREE_SHA:-}" ] && [ "$TXD_TREE_SHA" = "$STAGED_TREE_SHA" ]; then
+    case ",${TXD_VERIFIED_STAGES:-}," in *",$1,"*) return 0 ;; esac
+  fi
   [ -n "$TXD_BIN" ] && [ -n "$STAGED_TREE_SHA" ] && "$TXD_BIN" check-receipt "$STAGED_TREE_SHA" --stage "$1"
 }"#;
 
