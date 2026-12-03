@@ -19,6 +19,17 @@ pub struct SymbolLock {
     pub locked_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MetricsSummary {
+    pub total_prepares: u64,
+    pub total_applies: u64,
+    pub passed_applies: u64,
+    pub pre_test_catches: u64,
+    pub avg_apply_ms: f64,
+    pub total_elapsed_ms: f64,
+    pub total_estimated_saved_ms: f64,
+}
+
 /// Split SQLite storage:
 /// - `graph` (`<git_dir>/txd_graph.sqlite`): per-worktree `import_edges`, `exported_symbols`, `spec_assertions`.
 /// - `shared` (`<common_dir>/info/txd/index.sqlite`): cross-worktree `stage_receipts` and `symbol_locks`.
@@ -60,6 +71,29 @@ impl StateDb {
                  DELETE FROM spec_assertions;",
             )
             .map_err(|e| e.to_string())
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_file_graph_entries(&self, rel_path: &str) -> Result<(), String> {
+        self.graph
+            .execute(
+                "DELETE FROM import_edges WHERE importer_path = ?1",
+                params![rel_path],
+            )
+            .map_err(|e| e.to_string())?;
+        self.graph
+            .execute(
+                "DELETE FROM exported_symbols WHERE file_path = ?1",
+                params![rel_path],
+            )
+            .map_err(|e| e.to_string())?;
+        self.graph
+            .execute(
+                "DELETE FROM spec_assertions WHERE spec_path = ?1",
+                params![rel_path],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn insert_import_edge(&self, importer: &str, imported: &str) -> Result<(), String> {
@@ -348,6 +382,69 @@ impl StateDb {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn record_tx_metric(
+        &self,
+        op: &str,
+        ok: bool,
+        stage_failed: Option<&str>,
+        elapsed_ms: f64,
+        estimated_saved_ms: f64,
+        specs_run: usize,
+    ) -> Result<(), String> {
+        let now = now_ms() as i64;
+        self.shared
+            .execute(
+                "INSERT INTO tx_metrics
+                 (op, ok, stage_failed, elapsed_ms, estimated_saved_ms, specs_run, recorded_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    op,
+                    if ok { 1i64 } else { 0i64 },
+                    stage_failed,
+                    elapsed_ms,
+                    estimated_saved_ms,
+                    specs_run as i64,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn query_metrics_summary(&self) -> Result<MetricsSummary, String> {
+        let mut stmt = self
+            .shared
+            .prepare(
+                "SELECT
+                     COALESCE(SUM(CASE WHEN op = 'prepare' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN op IN ('apply', 'apply_dry_run', 'verify_worktree') THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN op IN ('apply', 'apply_dry_run', 'verify_worktree') AND ok = 1 THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE
+                         WHEN ok = 0
+                          AND stage_failed IS NOT NULL
+                          AND stage_failed NOT IN ('specs', 'specs_runner', 'git_branch', 'git_tree', 'promote', 'slot_stage', 'git_status', 'spec_graph')
+                         THEN 1 ELSE 0
+                     END), 0),
+                     COALESCE(AVG(CASE WHEN op IN ('apply', 'apply_dry_run', 'verify_worktree') THEN elapsed_ms END), 0.0),
+                     COALESCE(SUM(elapsed_ms), 0.0),
+                     COALESCE(SUM(estimated_saved_ms), 0.0)
+                 FROM tx_metrics",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_row([], |r| {
+            Ok(MetricsSummary {
+                total_prepares: r.get::<_, i64>(0)? as u64,
+                total_applies: r.get::<_, i64>(1)? as u64,
+                passed_applies: r.get::<_, i64>(2)? as u64,
+                pre_test_catches: r.get::<_, i64>(3)? as u64,
+                avg_apply_ms: r.get::<_, f64>(4)?,
+                total_elapsed_ms: r.get::<_, f64>(5)?,
+                total_estimated_saved_ms: r.get::<_, f64>(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())
+    }
 }
 
 fn init_graph_schema(conn: &Connection) -> Result<(), String> {
@@ -401,6 +498,17 @@ fn init_shared_schema(conn: &Connection) -> Result<(), String> {
              agent_id     TEXT NOT NULL,
              locked_at_ms INTEGER NOT NULL,
              PRIMARY KEY (target_path, symbol_name)
+         );
+
+         CREATE TABLE IF NOT EXISTS tx_metrics (
+             id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+             op                 TEXT NOT NULL,
+             ok                 INTEGER NOT NULL,
+             stage_failed       TEXT,
+             elapsed_ms         REAL NOT NULL,
+             estimated_saved_ms REAL NOT NULL,
+             specs_run          INTEGER NOT NULL,
+             recorded_at_ms     INTEGER NOT NULL
          );",
     )
     .map_err(|e| e.to_string())
@@ -409,9 +517,15 @@ fn init_shared_schema(conn: &Connection) -> Result<(), String> {
 pub fn is_test_file_path(path: &str) -> bool {
     path.ends_with(".spec.ts")
         || path.ends_with(".spec.tsx")
+        || path.ends_with(".spec.js")
+        || path.ends_with(".spec.jsx")
         || path.ends_with(".test.ts")
         || path.ends_with(".test.tsx")
+        || path.ends_with(".test.js")
+        || path.ends_with(".test.jsx")
         || path.ends_with(".isolated.ts")
+        || path.starts_with("__tests__/")
+        || path.contains("/__tests__/")
 }
 
 fn now_ms() -> u64 {
@@ -419,4 +533,120 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_in_memory_db() -> StateDb {
+        let graph = Connection::open_in_memory().unwrap();
+        init_graph_schema(&graph).unwrap();
+        let shared = Connection::open_in_memory().unwrap();
+        init_shared_schema(&shared).unwrap();
+        StateDb { graph, shared }
+    }
+
+    #[test]
+    fn test_is_test_file_path_variants() {
+        for valid in [
+            "src/a.spec.ts",
+            "src/a.spec.tsx",
+            "src/a.spec.js",
+            "src/a.spec.jsx",
+            "src/a.test.ts",
+            "src/a.test.tsx",
+            "src/a.test.js",
+            "src/a.test.jsx",
+            "server/tests/foo.isolated.ts",
+            "__tests__/unit.ts",
+            "__tests__/nested/helper.js",
+            "packages/web/src/__tests__/card.tsx",
+        ] {
+            assert!(is_test_file_path(valid), "expected test path: {valid}");
+        }
+
+        for non_test in [
+            "src/a.ts",
+            "src/a.tsx",
+            "src/a.js",
+            "src/a.jsx",
+            "src/testing.ts",
+            "src/my__tests__/file.ts",
+            "src/__tests__foo/bar.ts",
+            "tests/helpers.ts",
+        ] {
+            assert!(
+                !is_test_file_path(non_test),
+                "expected non-test path: {non_test}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_clear_file_graph_entries_scoped_per_file() {
+        let db = open_in_memory_db();
+        db.insert_import_edge("src/a.ts", "src/shared.ts").unwrap();
+        db.insert_import_edge("src/b.ts", "src/shared.ts").unwrap();
+        db.insert_import_edge("src/b.ts", "src/a.ts").unwrap();
+        db.insert_export("src/a.ts", "foo", "export function foo()").unwrap();
+        db.insert_export("src/b.ts", "bar", "export function bar()").unwrap();
+        db.insert_spec_assertion("tests/a.spec.ts", "works", &["expect(1).toBe(1)".into()])
+            .unwrap();
+        db.insert_spec_assertion("tests/b.spec.ts", "stays", &["expect(2).toBe(2)".into()])
+            .unwrap();
+
+        db.clear_file_graph_entries("src/a.ts").unwrap();
+        // `src/a.ts` outgoing edges & exports cleared, `src/b.ts` edges & exports intact
+        assert!(db.exports_for_file("src/a.ts").unwrap().is_empty());
+        assert_eq!(db.exports_for_file("src/b.ts").unwrap().len(), 1);
+        let (deps_shared, _) = db
+            .transitive_dependents(&["src/shared.ts".to_string()])
+            .unwrap();
+        assert!(deps_shared.contains(&"src/b.ts".to_string()));
+        assert!(!deps_shared.contains(&"src/a.ts".to_string()));
+        // Inbound edge from `src/b.ts` -> `src/a.ts` preserved (only `importer_path = ?1` deleted)
+        let (deps_a, _) = db.transitive_dependents(&["src/a.ts".to_string()]).unwrap();
+        assert!(deps_a.contains(&"src/b.ts".to_string()));
+
+        db.clear_file_graph_entries("tests/a.spec.ts").unwrap();
+        assert_eq!(db.all_indexed_specs().unwrap(), vec!["tests/b.spec.ts"]);
+    }
+
+    #[test]
+    fn test_tx_metrics_summary_empty_and_populated() {
+        let db = open_in_memory_db();
+        let empty = db.query_metrics_summary().unwrap();
+        assert_eq!(empty.total_prepares, 0);
+        assert_eq!(empty.total_applies, 0);
+        assert_eq!(empty.passed_applies, 0);
+        assert_eq!(empty.pre_test_catches, 0);
+        assert_eq!(empty.avg_apply_ms, 0.0);
+        assert_eq!(empty.total_elapsed_ms, 0.0);
+        assert_eq!(empty.total_estimated_saved_ms, 0.0);
+
+        db.record_tx_metric("prepare", true, None, 4.0, 0.0, 0)
+            .unwrap();
+        db.record_tx_metric("prepare", true, None, 6.0, 0.0, 0)
+            .unwrap();
+        db.record_tx_metric("apply", true, None, 100.0, 3000.0, 3)
+            .unwrap();
+        db.record_tx_metric("apply", false, Some("typecheck"), 50.0, 2450.0, 0)
+            .unwrap();
+        db.record_tx_metric("apply", false, Some("guardrails"), 10.0, 2490.0, 0)
+            .unwrap();
+        db.record_tx_metric("apply", false, Some("specs"), 240.0, 0.0, 2)
+            .unwrap();
+        db.record_tx_metric("verify_worktree", true, None, 100.0, 3500.0, 4)
+            .unwrap();
+
+        let summary = db.query_metrics_summary().unwrap();
+        assert_eq!(summary.total_prepares, 2);
+        assert_eq!(summary.total_applies, 5);
+        assert_eq!(summary.passed_applies, 2);
+        assert_eq!(summary.pre_test_catches, 2);
+        assert!((summary.avg_apply_ms - 100.0).abs() < 1e-6);
+        assert!((summary.total_elapsed_ms - 510.0).abs() < 1e-6);
+        assert!((summary.total_estimated_saved_ms - 11440.0).abs() < 1e-6);
+    }
 }

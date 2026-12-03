@@ -1,8 +1,8 @@
 use crate::cow::promote_mutations_atomic;
-use crate::db::{SpecAssertion, StateDb, SymbolLock};
+use crate::db::{MetricsSummary, SpecAssertion, StateDb, SymbolLock, is_test_file_path};
 use crate::git_tree::{
     DirtyWorktreePaths, GitPaths, commit_sandbox_to_branch, compute_lockfile_hash,
-    compute_sandbox_tree_sha, list_worktree_dirty_paths,
+    compute_sandbox_tree_sha, head_commit_sha, list_worktree_dirty_paths,
 };
 use crate::invariants::{InvariantEngine, InvariantGuidance};
 use crate::spec_index::{
@@ -12,17 +12,18 @@ use crate::warm_ts::{WarmTsServer, maybe_run_route_typegen};
 use crate::warm_vitest::SlotPool;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
+    Arc, Condvar, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct CountingSemaphore {
     avail: Mutex<usize>,
@@ -107,6 +108,29 @@ pub enum DaemonRequest {
         message: Option<String>,
         agent_id: Option<String>,
     },
+    ApplyDryRun {
+        edits: Vec<FileEdit>,
+        branch: Option<String>,
+        message: Option<String>,
+        agent_id: Option<String>,
+    },
+    VerifyWorktree,
+    Status,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub ok: bool,
+    pub pid: u32,
+    pub version: String,
+    pub uptime_secs: u64,
+    pub worktree_root: String,
+    pub graph_db_path: String,
+    pub shared_db_path: String,
+    pub runner_backend: String,
+    pub slot_count: usize,
+    pub indexed_specs: usize,
+    pub metrics: MetricsSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,49 +171,259 @@ pub struct ApplyResponse {
     pub timings: ApplyTimings,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoFingerprint {
+    pub head_sha: String,
+    pub lockfile_mtime_ns: Option<u128>,
+    pub invariants_mtime_ns: Option<u128>,
+}
+
 pub struct DaemonState {
     pub git_paths: GitPaths,
     pub db: Mutex<StateDb>,
-    pub invariants: InvariantEngine,
+    pub invariants: Mutex<InvariantEngine>,
     pub ws_meta: WorkspaceTestMeta,
     pub eslint_matcher: Option<GlobSet>,
-    pub lockfile_sha: String,
+    pub lockfile_sha: Mutex<String>,
+    pub fingerprint: Mutex<RepoFingerprint>,
     pub ts: Mutex<WarmTsServer>,
     pub slots: SlotPool,
+    pub slot_count: usize,
     pub fmt_sem: CountingSemaphore,
     pub promote_lock: Mutex<()>,
     pub shutdown: AtomicBool,
+    pub started_at: Instant,
+    pub last_activity_ms: AtomicU64,
+    pub in_flight: AtomicUsize,
+}
+
+static VERIFIED_SOCKETS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+
+fn verified_sockets() -> &'static Mutex<BTreeSet<PathBuf>> {
+    VERIFIED_SOCKETS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn repo_hash_12(worktree_root: &Path) -> String {
+    blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex()[..12].to_string()
+}
+
+fn socks_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".txd/socks")
 }
 
 pub fn sock_path_for_repo(worktree_root: &Path) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let repo_hash = &blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex()[..12];
-    PathBuf::from(home)
-        .join(".txd/socks")
-        .join(format!("{repo_hash}.sock"))
+    socks_dir().join(format!("{}.sock", repo_hash_12(worktree_root)))
+}
+
+fn daemon_lock_path_for_repo(worktree_root: &Path) -> PathBuf {
+    socks_dir().join(format!("{}.daemon.lock", repo_hash_12(worktree_root)))
+}
+
+fn boot_lock_path_for_repo(worktree_root: &Path) -> PathBuf {
+    socks_dir().join(format!("{}.boot.lock", repo_hash_12(worktree_root)))
 }
 
 pub fn slots_root_for_repo(worktree_root: &Path) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/shared".to_string());
-    let repo_hash = &blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex()[..12];
+    let repo_hash = repo_hash_12(worktree_root);
     PathBuf::from(home).join(".txd/slots").join(repo_hash)
+}
+
+enum TryLockResult {
+    Acquired,
+    WouldBlock,
+}
+
+fn flock_try_exclusive(file: &File) -> Result<TryLockResult, String> {
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(TryLockResult::Acquired);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.kind() == ErrorKind::WouldBlock {
+            return Ok(TryLockResult::WouldBlock);
+        }
+        return Err(format!("flock LOCK_EX|LOCK_NB failed: {err}"));
+    }
+}
+
+fn flock_blocking(file: &File) -> Result<(), String> {
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("flock LOCK_EX failed: {err}"));
+    }
+}
+
+fn is_daemon_lock_held(worktree_root: &Path) -> bool {
+    let lock_path = daemon_lock_path_for_repo(worktree_root);
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    match flock_try_exclusive(&file) {
+        Ok(TryLockResult::Acquired) => {
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            false
+        }
+        Ok(TryLockResult::WouldBlock) => true,
+        Err(_) => false,
+    }
+}
+
+fn file_mtime_ns(path: &Path) -> Option<u128> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
+fn lockfile_mtime_ns(repo_root: &Path) -> Option<u128> {
+    for name in [
+        "bun.lock",
+        "bun.lockb",
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "Cargo.lock",
+    ] {
+        let p = repo_root.join(name);
+        if let Some(ns) = file_mtime_ns(&p) {
+            return Some(ns);
+        }
+    }
+    None
+}
+
+fn invariants_mtime_ns(repo_root: &Path) -> Option<u128> {
+    for rel in [".claude/invariants.json", ".claude/invariants.yaml"] {
+        let p = repo_root.join(rel);
+        if let Some(ns) = file_mtime_ns(&p) {
+            return Some(ns);
+        }
+    }
+    None
+}
+
+/// Reads current HEAD SHA via direct `.git/HEAD` + ref file reads (<0.05ms, no git subprocess on hot path).
+fn fast_head_sha(git_paths: &GitPaths) -> String {
+    let head_file = git_paths.git_dir.join("HEAD");
+    if let Ok(raw) = fs::read_to_string(&head_file) {
+        let trimmed = raw.trim();
+        if let Some(ref_name) = trimmed.strip_prefix("ref:") {
+            let ref_name = ref_name.trim();
+            for base in [&git_paths.git_dir, &git_paths.common_dir] {
+                let ref_path = base.join(ref_name);
+                if let Ok(sha) = fs::read_to_string(&ref_path) {
+                    let s = sha.trim();
+                    if !s.is_empty() {
+                        return s.to_string();
+                    }
+                }
+            }
+            let packed = git_paths.common_dir.join("packed-refs");
+            if let Ok(content) = fs::read_to_string(&packed) {
+                for line in content.lines() {
+                    if line.starts_with('#') || line.starts_with('^') {
+                        continue;
+                    }
+                    if let Some((sha, name)) = line.split_once(' ') {
+                        if name.trim() == ref_name {
+                            return sha.trim().to_string();
+                        }
+                    }
+                }
+            }
+        } else if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    head_commit_sha(&git_paths.worktree_root)
+}
+
+fn capture_repo_fingerprint(git_paths: &GitPaths) -> RepoFingerprint {
+    let repo_root = git_paths.worktree_root.as_path();
+    RepoFingerprint {
+        head_sha: fast_head_sha(git_paths),
+        lockfile_mtime_ns: lockfile_mtime_ns(repo_root),
+        invariants_mtime_ns: invariants_mtime_ns(repo_root),
+    }
+}
+
+fn refresh_repo_state_if_stale(state: &DaemonState) {
+    let current = capture_repo_fingerprint(&state.git_paths);
+    let mut fp = state.fingerprint.lock().unwrap();
+    let head_changed = current.head_sha != fp.head_sha;
+    let lockfile_changed = current.lockfile_mtime_ns != fp.lockfile_mtime_ns;
+    let invariants_changed = current.invariants_mtime_ns != fp.invariants_mtime_ns;
+    if !head_changed && !lockfile_changed && !invariants_changed {
+        return;
+    }
+
+    let repo_root = state.git_paths.worktree_root.as_path();
+    if lockfile_changed {
+        *state.lockfile_sha.lock().unwrap() = compute_lockfile_hash(repo_root);
+    }
+    if invariants_changed {
+        *state.invariants.lock().unwrap() = InvariantEngine::load(repo_root);
+    }
+    if head_changed {
+        let db = state.db.lock().unwrap();
+        let _ = index_repository(repo_root, &db);
+    }
+    *fp = current;
 }
 
 pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String> {
     let repo_root = git_paths.worktree_root.as_path();
+    let sock_path = sock_path_for_repo(repo_root);
+    if let Some(p) = sock_path.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+
+    // Acquire singleton daemon flock BEFORE touching sock_path or spawning workers.
+    let daemon_lock_path = daemon_lock_path_for_repo(repo_root);
+    let _daemon_lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&daemon_lock_path)
+        .map_err(|e| format!("open daemon lock: {e}"))?;
+    if matches!(flock_try_exclusive(&_daemon_lock)?, TryLockResult::WouldBlock) {
+        return Ok(());
+    }
+
     let db = StateDb::open(git_paths)?;
     index_repository(repo_root, &db)?;
 
     let invariants = InvariantEngine::load(repo_root);
     let ws_meta = discover_workspace_meta(repo_root);
     let eslint_matcher = build_eslint_matcher(repo_root);
+    let lockfile_sha = compute_lockfile_hash(repo_root);
+    let fingerprint = capture_repo_fingerprint(git_paths);
 
-    let sock_path = sock_path_for_repo(repo_root);
     if sock_path.exists() {
         let _ = fs::remove_file(&sock_path);
-    }
-    if let Some(p) = sock_path.parent() {
-        fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
 
     let slots_root = slots_root_for_repo(repo_root);
@@ -203,15 +437,20 @@ pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String>
     let state = Arc::new(DaemonState {
         git_paths: git_paths.clone(),
         db: Mutex::new(db),
-        invariants,
+        invariants: Mutex::new(invariants),
         ws_meta: ws_meta.clone(),
         eslint_matcher,
-        lockfile_sha: compute_lockfile_hash(repo_root),
+        lockfile_sha: Mutex::new(lockfile_sha),
+        fingerprint: Mutex::new(fingerprint),
         ts: Mutex::new(ts),
         slots,
+        slot_count,
         fmt_sem: CountingSemaphore::new(8),
         promote_lock: Mutex::new(()),
         shutdown: AtomicBool::new(false),
+        started_at: Instant::now(),
+        last_activity_ms: AtomicU64::new(now_epoch_ms()),
+        in_flight: AtomicUsize::new(0),
     });
 
     let listener = UnixListener::bind(&sock_path).map_err(|e| format!("bind sock: {e}"))?;
@@ -222,9 +461,42 @@ pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String>
         if ws_meta.is_bun_runner { "bun" } else { "vitest" }
     );
 
+    let idle_timeout_secs: u64 = std::env::var("TXD_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1800);
+    if idle_timeout_secs > 0 {
+        let wd_state = Arc::clone(&state);
+        let wd_sock = sock_path.clone();
+        let timeout_ms = idle_timeout_secs.saturating_mul(1000);
+        let poll = Duration::from_secs(10).min(Duration::from_secs(idle_timeout_secs));
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(poll);
+                if wd_state.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                let in_flight = wd_state.in_flight.load(Ordering::Acquire);
+                let last = wd_state.last_activity_ms.load(Ordering::Relaxed);
+                let idle_ms = now_epoch_ms().saturating_sub(last);
+                if in_flight == 0 && idle_ms >= timeout_ms {
+                    eprintln!(
+                        "[txd] idle timeout ({idle_timeout_secs}s) reached; shutting down cleanly"
+                    );
+                    wd_state.shutdown.store(true, Ordering::Relaxed);
+                    let _ = UnixStream::connect(&wd_sock);
+                    break;
+                }
+            }
+        });
+    }
+
     for stream in listener.incoming() {
         match stream {
             Ok(conn) => {
+                if state.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 let st = Arc::clone(&state);
                 let sp = sock_path.clone();
                 std::thread::spawn(move || {
@@ -237,23 +509,115 @@ pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String>
             break;
         }
     }
+    drop(listener);
     let _ = fs::remove_file(&sock_path);
+    drop(_daemon_lock);
     Ok(())
 }
 
 pub fn send_request(worktree_root: &Path, req: &DaemonRequest) -> Result<serde_json::Value, String> {
-    // Auto-start background `txd daemon` on first `Prepare` / `Apply` / `LockSymbol` if not running!
     let sock = sock_path_for_repo(worktree_root);
-    let can_autostart = !matches!(req, DaemonRequest::Ping | DaemonRequest::Shutdown);
-    if can_autostart && UnixStream::connect(&sock).is_err() {
-        spawn_detached_daemon(worktree_root)?;
+    if matches!(req, DaemonRequest::Shutdown) {
+        verified_sockets().lock().unwrap().remove(&sock);
+        return send_request_on_sock(&sock, req, None);
     }
 
+    let can_autostart = !matches!(
+        req,
+        DaemonRequest::Ping | DaemonRequest::Shutdown | DaemonRequest::Status
+    );
+    if can_autostart {
+        ensure_daemon_ready(worktree_root, &sock)?;
+    }
+
+    send_request_on_sock(&sock, req, None)
+}
+
+fn daemon_version_matches(sock: &Path) -> bool {
+    match send_request_on_sock(sock, &DaemonRequest::Ping, Some(Duration::from_secs(3))) {
+        Ok(resp) => {
+            resp.get("version").and_then(|v| v.as_str()) == Some(env!("CARGO_PKG_VERSION"))
+        }
+        Err(_) => false,
+    }
+}
+
+fn ensure_daemon_ready(worktree_root: &Path, sock: &Path) -> Result<(), String> {
+    let already_verified = verified_sockets().lock().unwrap().contains(sock);
+    if already_verified {
+        if UnixStream::connect(sock).is_ok() {
+            return Ok(());
+        }
+        verified_sockets().lock().unwrap().remove(sock);
+        spawn_detached_daemon(worktree_root)?;
+        verified_sockets().lock().unwrap().insert(sock.to_path_buf());
+        return Ok(());
+    }
+
+    let skip_version_check =
+        std::env::var("TXD_SKIP_VERSION_CHECK").ok().as_deref() == Some("1");
+    if UnixStream::connect(sock).is_ok() {
+        if !skip_version_check && !daemon_version_matches(sock) {
+            upgrade_daemon_under_boot_lock(worktree_root, sock)?;
+        }
+        verified_sockets().lock().unwrap().insert(sock.to_path_buf());
+        return Ok(());
+    }
+
+    spawn_detached_daemon(worktree_root)?;
+    verified_sockets().lock().unwrap().insert(sock.to_path_buf());
+    Ok(())
+}
+
+fn upgrade_daemon_under_boot_lock(worktree_root: &Path, sock: &Path) -> Result<(), String> {
+    if let Some(p) = sock.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let boot_lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(boot_lock_path_for_repo(worktree_root))
+        .map_err(|e| format!("open boot lock: {e}"))?;
+    flock_blocking(&boot_lock)?;
+
+    let res = (|| -> Result<(), String> {
+        if UnixStream::connect(sock).is_ok() {
+            if daemon_version_matches(sock) {
+                return Ok(());
+            }
+            let _ = send_request_on_sock(
+                sock,
+                &DaemonRequest::Shutdown,
+                Some(Duration::from_secs(2)),
+            );
+            let close_deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < close_deadline {
+                if UnixStream::connect(sock).is_err() && !is_daemon_lock_held(worktree_root) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        spawn_detached_daemon_locked(worktree_root, sock)
+    })();
+
+    unsafe {
+        libc::flock(boot_lock.as_raw_fd(), libc::LOCK_UN);
+    }
+    drop(boot_lock);
+    res
+}
+
+fn send_request_on_sock(
+    sock: &Path,
+    req: &DaemonRequest,
+    timeout: Option<Duration>,
+) -> Result<serde_json::Value, String> {
     let mut last_err = String::new();
     let mut stream_opt = None;
 
     for attempt in 0..60u64 {
-        match UnixStream::connect(&sock) {
+        match UnixStream::connect(sock) {
             Ok(s) => {
                 stream_opt = Some(s);
                 break;
@@ -283,6 +647,11 @@ pub fn send_request(worktree_root: &Path, req: &DaemonRequest) -> Result<serde_j
         )
     })?;
 
+    if let Some(dur) = timeout {
+        let _ = stream.set_read_timeout(Some(dur));
+        let _ = stream.set_write_timeout(Some(dur));
+    }
+
     let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
     writeln!(stream, "{line}").map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
@@ -295,8 +664,37 @@ pub fn send_request(worktree_root: &Path, req: &DaemonRequest) -> Result<serde_j
 
 fn spawn_detached_daemon(worktree_root: &Path) -> Result<(), String> {
     let sock = sock_path_for_repo(worktree_root);
+    if let Some(p) = sock.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+
+    let boot_lock_path = boot_lock_path_for_repo(worktree_root);
+    let boot_lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&boot_lock_path)
+        .map_err(|e| format!("open boot lock: {e}"))?;
+    flock_blocking(&boot_lock)?;
+
+    let res = spawn_detached_daemon_locked(worktree_root, &sock);
+
+    unsafe {
+        libc::flock(boot_lock.as_raw_fd(), libc::LOCK_UN);
+    }
+    drop(boot_lock);
+    res
+}
+
+fn spawn_detached_daemon_locked(worktree_root: &Path, sock: &Path) -> Result<(), String> {
+    // Re-check inside boot lock: a prior queued caller may have already started the daemon.
+    if UnixStream::connect(sock).is_ok()
+        && send_request_on_sock(sock, &DaemonRequest::Ping, Some(Duration::from_secs(2))).is_ok()
+    {
+        return Ok(());
+    }
+
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let _child = Command::new(exe)
+    let mut child = Command::new(&exe)
         .args([
             "daemon",
             "--repo",
@@ -311,13 +709,60 @@ fn spawn_detached_daemon(worktree_root: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to auto-start txd daemon: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(25);
+    let mut respawned = false;
     while Instant::now() < deadline {
-        if sock.exists() && UnixStream::connect(&sock).is_ok() {
+        if sock.exists()
+            && UnixStream::connect(sock).is_ok()
+            && send_request_on_sock(sock, &DaemonRequest::Ping, Some(Duration::from_secs(2)))
+                .is_ok()
+        {
             return Ok(());
+        }
+        if !respawned {
+            if let Ok(Some(status)) = child.try_wait() {
+                if status.success() && !is_daemon_lock_held(worktree_root) {
+                    // Prior exiting daemon released daemon.lock right after our spawn; retry once.
+                    respawned = true;
+                    child = Command::new(&exe)
+                        .args([
+                            "daemon",
+                            "--repo",
+                            &worktree_root.to_string_lossy(),
+                            "--slots",
+                            "2",
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| format!("failed to auto-start txd daemon: {e}"))?;
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     Err("timed out waiting for auto-started txd daemon".to_string())
+}
+
+struct InFlightGuard<'a>(&'a DaemonState);
+
+impl<'a> InFlightGuard<'a> {
+    fn enter(state: &'a DaemonState) -> Self {
+        state.in_flight.fetch_add(1, Ordering::AcqRel);
+        state
+            .last_activity_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
+        Self(state)
+    }
+}
+
+impl<'a> Drop for InFlightGuard<'a> {
+    fn drop(&mut self) {
+        self.0
+            .last_activity_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &Path) {
@@ -330,22 +775,45 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
         return;
     }
 
-    let req: DaemonRequest = match serde_json::from_str(line.trim()) {
+    let _in_flight = InFlightGuard::enter(state);
+
+    let raw_val: serde_json::Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_json(&mut stream, &serde_json::json!({ "error": e.to_string() }));
+            return;
+        }
+    };
+    let wire_apply_dry_run = raw_val.get("op").and_then(|v| v.as_str()) == Some("apply")
+        && raw_val.get("dry_run").and_then(|v| v.as_bool()) == Some(true);
+
+    let req: DaemonRequest = match serde_json::from_value(raw_val) {
         Ok(r) => r,
         Err(e) => {
-            let _ = writeln!(stream, r#"{{"error":"{e}"}}"#);
+            let _ = write_json(&mut stream, &serde_json::json!({ "error": e.to_string() }));
             return;
         }
     };
 
     match req {
         DaemonRequest::Ping => {
-            let _ = writeln!(stream, r#"{{"pong":true}}"#);
+            let _ = write_json(
+                &mut stream,
+                &serde_json::json!({
+                    "pong": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "pid": std::process::id(),
+                }),
+            );
         }
         DaemonRequest::Shutdown => {
             state.shutdown.store(true, Ordering::Relaxed);
             let _ = writeln!(stream, r#"{{"shutting_down":true}}"#);
             let _ = UnixStream::connect(sock_path);
+        }
+        DaemonRequest::Status => {
+            let resp = execute_status(state);
+            let _ = write_json(&mut stream, &resp);
         }
         DaemonRequest::Prepare { paths } => match execute_prepare(state, &paths) {
             Ok(resp) => {
@@ -360,11 +828,18 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
             symbol,
             agent_id,
         } => {
+            let safe_path = match validate_safe_rel_path(&path) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = write_json(&mut stream, &serde_json::json!({ "error": e }));
+                    return;
+                }
+            };
             let res = state
                 .db
                 .lock()
                 .unwrap()
-                .acquire_symbol_lock(&path, &symbol, &agent_id);
+                .acquire_symbol_lock(&safe_path, &symbol, &agent_id);
             match res {
                 Ok(None) => {
                     let _ = writeln!(stream, r#"{{"acquired":true}}"#);
@@ -396,7 +871,28 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
                 branch.as_deref(),
                 message.as_deref(),
                 agent_id.as_deref(),
+                wire_apply_dry_run,
             );
+            let _ = write_json(&mut stream, &resp);
+        }
+        DaemonRequest::ApplyDryRun {
+            edits,
+            branch,
+            message,
+            agent_id,
+        } => {
+            let resp = execute_apply(
+                state,
+                edits,
+                branch.as_deref(),
+                message.as_deref(),
+                agent_id.as_deref(),
+                true,
+            );
+            let _ = write_json(&mut stream, &resp);
+        }
+        DaemonRequest::VerifyWorktree => {
+            let resp = execute_verify_worktree(state);
             let _ = write_json(&mut stream, &resp);
         }
     }
@@ -408,13 +904,331 @@ fn write_json<T: Serialize>(stream: &mut UnixStream, val: &T) -> std::io::Result
     stream.flush()
 }
 
+/// Validates and normalizes a repo-relative path across trust boundaries.
+/// Strips leading `./`; rejects empty paths, NUL bytes, leading `/`, Windows drive letters,
+/// any `..` traversal component, and `.git` or `.git/...` segments.
+pub fn validate_safe_rel_path(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("invalid path: NUL byte not allowed".to_string());
+    }
+
+    let mut s = raw;
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+
+    if s.is_empty() {
+        return Err("invalid path: path must not be empty".to_string());
+    }
+    if s.starts_with('/') || s.starts_with('\\') {
+        return Err(format!("invalid path '{raw}': absolute path not allowed"));
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "invalid path '{raw}': Windows drive path not allowed"
+        ));
+    }
+
+    // Defense-in-depth on mixed `/` and `\` segments (e.g. `src/..\foo` or `.git\config` on Unix).
+    if s.contains('\\') {
+        for piece in s.split(['/', '\\']) {
+            if piece == ".." {
+                return Err(format!(
+                    "invalid path '{raw}': parent traversal '..' not allowed"
+                ));
+            }
+            if piece == ".git" {
+                return Err(format!("invalid path '{raw}': '.git' segment not allowed"));
+            }
+        }
+    }
+
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in Path::new(s).components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("invalid path '{raw}': absolute path not allowed"));
+            }
+            Component::ParentDir => {
+                return Err(format!(
+                    "invalid path '{raw}': parent traversal '..' not allowed"
+                ));
+            }
+            Component::CurDir => continue,
+            Component::Normal(os) => {
+                let seg = os
+                    .to_str()
+                    .ok_or_else(|| format!("invalid path '{raw}': non-UTF-8 segment"))?;
+                if seg == ".git" {
+                    return Err(format!("invalid path '{raw}': '.git' segment not allowed"));
+                }
+                parts.push(seg);
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return Err(format!("invalid path '{raw}': path must not be empty"));
+    }
+
+    Ok(parts.join("/"))
+}
+
+struct LineSpan<'a> {
+    start: usize,
+    end_no_nl: usize,
+    end_with_nl: usize,
+    text: &'a str,
+}
+
+fn split_line_spans(buf: &str) -> Vec<LineSpan<'_>> {
+    let mut spans = Vec::new();
+    let bytes = buf.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        let end_no_nl = if i > start && bytes[i - 1] == b'\r' {
+            i - 1
+        } else {
+            i
+        };
+        let end_with_nl = if i < bytes.len() && bytes[i] == b'\n' {
+            i += 1;
+            i
+        } else {
+            i
+        };
+        spans.push(LineSpan {
+            start,
+            end_no_nl,
+            end_with_nl,
+            text: &buf[start..end_no_nl],
+        });
+    }
+    spans
+}
+
+fn extract_tokens(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| !tok.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn find_closest_line_window(buf: &str, old: &str) -> Option<(usize, usize, String)> {
+    let buf_lines: Vec<&str> = buf.lines().collect();
+    if buf_lines.is_empty() {
+        return None;
+    }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let old_tokens = extract_tokens(old);
+    let first_non_empty = old_lines
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty());
+
+    let win_len = old_lines.len().clamp(1, 12).min(buf_lines.len());
+    let mut best_start = 0usize;
+    let mut best_score = 0usize;
+
+    for i in 0..=(buf_lines.len() - win_len) {
+        let mut score = 0usize;
+        let mut win_tokens: BTreeSet<String> = BTreeSet::new();
+        for j in 0..win_len {
+            let line = buf_lines[i + j];
+            let trimmed = line.trim();
+            if j < old_lines.len() {
+                let old_trimmed = old_lines[j].trim();
+                if !old_trimmed.is_empty() && trimmed == old_trimmed {
+                    score += 10;
+                }
+            }
+            if let Some(fne) = first_non_empty {
+                if !trimmed.is_empty() && trimmed.contains(fne) {
+                    score += if j == 0 { 12 } else { 8 };
+                }
+            }
+            for tok in extract_tokens(line) {
+                win_tokens.insert(tok);
+            }
+        }
+        for tok in &old_tokens {
+            if win_tokens.contains(tok) {
+                score += 2;
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best_start = i;
+        }
+    }
+
+    let best_end = best_start + win_len;
+    let snippet = buf_lines[best_start..best_end]
+        .iter()
+        .enumerate()
+        .map(|(offset, line)| format!("{:>4} | {line}", best_start + offset + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((best_start + 1, best_end, snippet))
+}
+
+/// 3-tier resilient hunk patcher:
+/// - Tier 1: exact substring match
+/// - Tier 2: CRLF-normalized substring match (restoring CRLF if `buf` uses `\r\n`)
+/// - Tier 3: line-by-line `trim_end()` match across contiguous spans (unique match only)
+/// On 0 matches, includes `closest lines L<start>-L<end>:\n<snippet>` for fast recovery.
+pub fn apply_single_hunk(
+    buf: &str,
+    patch: &HunkPatch,
+    label: &str,
+    hunk_idx: usize,
+) -> Result<String, String> {
+    if patch.old.is_empty() {
+        return Err(format!(
+            "{label}: patch hunk #{} `old` snippet must not be empty",
+            hunk_idx + 1
+        ));
+    }
+
+    // Tier 1: Exact substring match
+    let exact_count = buf.matches(&patch.old).count();
+    if exact_count == 1 {
+        return Ok(buf.replacen(&patch.old, &patch.new, 1));
+    }
+    if exact_count > 1 {
+        return Err(format!(
+            "{label}: patch hunk #{} matched {exact_count} locations — include 2-3 surrounding context lines in `old`",
+            hunk_idx + 1
+        ));
+    }
+
+    // Tier 2: CRLF normalization when line endings differ
+    let buf_uses_crlf = buf.contains("\r\n");
+    if buf_uses_crlf || patch.old.contains("\r\n") {
+        let norm_buf = buf.replace("\r\n", "\n");
+        let norm_old = patch.old.replace("\r\n", "\n");
+        let norm_new = patch.new.replace("\r\n", "\n");
+        let crlf_count = norm_buf.matches(&norm_old).count();
+        if crlf_count == 1 {
+            let replaced = norm_buf.replacen(&norm_old, &norm_new, 1);
+            return Ok(if buf_uses_crlf {
+                replaced.replace('\n', "\r\n")
+            } else {
+                replaced
+            });
+        }
+        if crlf_count > 1 {
+            return Err(format!(
+                "{label}: patch hunk #{} matched {crlf_count} locations (after CRLF normalization) — include 2-3 surrounding context lines in `old`",
+                hunk_idx + 1
+            ));
+        }
+    }
+
+    // Tier 3: Line-by-line `trim_end()` contiguous span match
+    let norm_old = patch.old.replace("\r\n", "\n");
+    let old_has_trailing_nl = norm_old.ends_with('\n');
+    let old_lines: Vec<&str> = norm_old.lines().collect();
+    let buf_spans = split_line_spans(buf);
+
+    if !old_lines.is_empty() && buf_spans.len() >= old_lines.len() {
+        let mut span_matches: Vec<usize> = Vec::new();
+        for i in 0..=(buf_spans.len() - old_lines.len()) {
+            let matched = old_lines
+                .iter()
+                .enumerate()
+                .all(|(j, old_l)| buf_spans[i + j].text.trim_end() == old_l.trim_end());
+            if matched {
+                span_matches.push(i);
+            }
+        }
+
+        if span_matches.len() == 1 {
+            let start_idx = span_matches[0];
+            let end_idx = start_idx + old_lines.len() - 1;
+            let byte_start = buf_spans[start_idx].start;
+            let byte_end = if old_has_trailing_nl {
+                buf_spans[end_idx].end_with_nl
+            } else {
+                buf_spans[end_idx].end_no_nl
+            };
+            let norm_new = patch.new.replace("\r\n", "\n");
+            let replacement = if buf_uses_crlf {
+                norm_new.replace('\n', "\r\n")
+            } else {
+                norm_new
+            };
+            let mut out = String::with_capacity(buf.len() + replacement.len());
+            out.push_str(&buf[..byte_start]);
+            out.push_str(&replacement);
+            out.push_str(&buf[byte_end..]);
+            return Ok(out);
+        }
+        if span_matches.len() > 1 {
+            return Err(format!(
+                "{label}: patch hunk #{} matched {} locations (ignoring trailing whitespace) — include 2-3 surrounding context lines in `old`",
+                hunk_idx + 1,
+                span_matches.len()
+            ));
+        }
+    }
+
+    if let Some((start_line, end_line, snippet)) = find_closest_line_window(buf, &patch.old) {
+        Err(format!(
+            "{label}: patch hunk #{} target snippet not found — closest lines L{start_line}-L{end_line}:\n{snippet}",
+            hunk_idx + 1
+        ))
+    } else {
+        Err(format!(
+            "{label}: patch hunk #{} target snippet not found (file is empty)",
+            hunk_idx + 1
+        ))
+    }
+}
+
 pub fn execute_prepare(state: &DaemonState, paths: &[String]) -> Result<PrepareResponse, String> {
     let t0 = Instant::now();
+    refresh_repo_state_if_stale(state);
     let repo_root = state.git_paths.worktree_root.as_path();
+
+    let clean_paths: Vec<String> = match paths.iter().map(|p| validate_safe_rel_path(p)).collect() {
+        Ok(v) => v,
+        Err(e) => {
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let _ = state.db.lock().unwrap().record_tx_metric(
+                "prepare",
+                false,
+                Some("path"),
+                elapsed_ms,
+                0.0,
+                0,
+            );
+            return Err(e);
+        }
+    };
 
     let (impact, spec_invariants, active_locks, target_exports) = {
         let db = state.db.lock().unwrap();
-        let impact = compute_impact_plan(&db, &state.ws_meta, paths)?;
+        let impact = match compute_impact_plan(&db, &state.ws_meta, &clean_paths) {
+            Ok(imp) => imp,
+            Err(e) => {
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let _ = db.record_tx_metric(
+                    "prepare",
+                    false,
+                    Some("spec_graph"),
+                    elapsed_ms,
+                    0.0,
+                    0,
+                );
+                return Err(e);
+            }
+        };
         let spec_invariants = db.assertions_for_specs(&impact.affected_specs)?;
         let active_locks = db.locks_for_paths(&impact.affected_sources)?;
 
@@ -427,10 +1241,10 @@ pub fn execute_prepare(state: &DaemonState, paths: &[String]) -> Result<PrepareR
         (impact, spec_invariants, active_locks, target_exports)
     };
 
-    let invariant_guidance = state.invariants.prepare_guidance(paths);
+    let invariant_guidance = state.invariants.lock().unwrap().prepare_guidance(&clean_paths);
 
     let mut files = Vec::new();
-    for p in paths {
+    for p in &clean_paths {
         let abs = repo_root.join(p);
         if let Ok(content) = fs::read_to_string(&abs) {
             files.push(FormattedFile {
@@ -440,8 +1254,15 @@ pub fn execute_prepare(state: &DaemonState, paths: &[String]) -> Result<PrepareR
         }
     }
 
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let _ = state
+        .db
+        .lock()
+        .unwrap()
+        .record_tx_metric("prepare", true, None, elapsed_ms, 0.0, 0);
+
     Ok(PrepareResponse {
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        elapsed_ms,
         target_exports,
         affected_sources: impact.affected_sources,
         affected_specs: impact.affected_specs,
@@ -457,13 +1278,13 @@ fn resolve_mutations(
     edits: Vec<FileEdit>,
 ) -> Result<(Vec<(String, String)>, Vec<String>), String> {
     let mut virtual_fs: BTreeMap<String, String> = BTreeMap::new();
-    let mut deleted_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut deleted_set: BTreeSet<String> = BTreeSet::new();
 
     for edit in edits {
         // 1. Rename / Move (`from` -> `to` or `path`)
         if let Some(src_raw) = edit.from {
-            let src = src_raw.trim_start_matches("./").to_string();
-            let dst = edit
+            let src = validate_safe_rel_path(&src_raw)?;
+            let dst_raw = edit
                 .to
                 .or_else(|| {
                     if edit.path.is_empty() {
@@ -472,9 +1293,8 @@ fn resolve_mutations(
                         Some(edit.path)
                     }
                 })
-                .ok_or_else(|| format!("rename from '{src}' missing 'to' destination path"))?
-                .trim_start_matches("./")
-                .to_string();
+                .ok_or_else(|| format!("rename from '{src}' missing 'to' destination path"))?;
+            let dst = validate_safe_rel_path(&dst_raw)?;
 
             let mut base_text = if let Some(mem) = virtual_fs.remove(&src) {
                 mem
@@ -488,30 +1308,15 @@ fn resolve_mutations(
             if let Some(full) = edit.content {
                 base_text = full;
             }
+            let rename_label = format!("{dst} (renamed)");
             for (idx, patch) in edit.patches.iter().enumerate() {
-                let count = base_text.matches(&patch.old).count();
-                if count == 0 {
-                    return Err(format!(
-                        "{dst} (renamed): patch hunk #{} `old` snippet not found",
-                        idx + 1
-                    ));
-                }
-                if count > 1 {
-                    return Err(format!(
-                        "{dst} (renamed): patch hunk #{} `old` matched {count} locations — include 2-3 context lines to disambiguate",
-                        idx + 1
-                    ));
-                }
-                base_text = base_text.replacen(&patch.old, &patch.new, 1);
+                base_text = apply_single_hunk(&base_text, patch, &rename_label, idx)?;
             }
             virtual_fs.insert(dst, base_text);
             continue;
         }
 
-        let target = edit.path.trim_start_matches("./").to_string();
-        if target.is_empty() {
-            return Err("FileEdit missing `path`".to_string());
-        }
+        let target = validate_safe_rel_path(&edit.path)?;
 
         // 2. Delete (`delete: true`)
         if edit.delete {
@@ -529,20 +1334,7 @@ fn resolve_mutations(
                     .map_err(|e| format!("cannot patch '{target}': {e}"))?
             };
             for (idx, patch) in edit.patches.iter().enumerate() {
-                let count = buf.matches(&patch.old).count();
-                if count == 0 {
-                    return Err(format!(
-                        "{target}: patch hunk #{} target snippet not found — re-call tx_prepare for latest file text",
-                        idx + 1
-                    ));
-                }
-                if count > 1 {
-                    return Err(format!(
-                        "{target}: patch hunk #{} matched {count} locations — include 2-3 surrounding context lines in `old`",
-                        idx + 1
-                    ));
-                }
-                buf = buf.replacen(&patch.old, &patch.new, 1);
+                buf = apply_single_hunk(&buf, patch, &target, idx)?;
             }
             deleted_set.remove(&target);
             virtual_fs.insert(target, buf);
@@ -571,9 +1363,26 @@ fn execute_apply(
     branch: Option<&str>,
     message: Option<&str>,
     agent_id: Option<&str>,
+    dry_run: bool,
+) -> ApplyResponse {
+    let op = if dry_run { "apply_dry_run" } else { "apply" };
+    let resp = execute_apply_inner(state, edits, branch, message, agent_id, dry_run);
+    record_apply_response_metric(state, op, &resp);
+    resp
+}
+
+fn execute_apply_inner(
+    state: &DaemonState,
+    edits: Vec<FileEdit>,
+    branch: Option<&str>,
+    message: Option<&str>,
+    agent_id: Option<&str>,
+    dry_run: bool,
 ) -> ApplyResponse {
     let total_t0 = Instant::now();
+    refresh_repo_state_if_stale(state);
     let repo_root = state.git_paths.worktree_root.as_path();
+    let lockfile_sha = state.lockfile_sha.lock().unwrap().clone();
 
     // 1. Resolve patches, renames, deletions, and full writes (<0.5ms)
     let (written_strings, deleted_strings) = match resolve_mutations(repo_root, edits) {
@@ -582,7 +1391,7 @@ fn execute_apply(
     };
 
     // 2. Synchronous `<1ms` `.claude/invariants.{yaml,json}` `pre_checks` + architectural guardrails
-    let inv_errors = state.invariants.check_files(&written_strings);
+    let inv_errors = state.invariants.lock().unwrap().check_files(&written_strings);
     if !inv_errors.is_empty() {
         return fail_apply("guardrails", inv_errors, 0, 0.0, 0.0, 0.0, total_t0);
     }
@@ -638,46 +1447,23 @@ fn execute_apply(
         }
     };
 
-    // 5. Run `biome check --write` + scoped `eslint` inside the CoW slot
+    // 5. Run auto-detected formatters/linters (`biome`/`prettier`, `oxlint`, scoped `eslint`) inside CoW slot
     let lint_t0 = Instant::now();
     let mut formatted_pairs: Vec<(PathBuf, String)> = Vec::with_capacity(initial_written_paths.len());
     let mut formatted_files: Vec<FormattedFile> = Vec::with_capacity(initial_written_paths.len());
 
-    {
-        let _permit = state.fmt_sem.acquire();
-        if let Err(biome_err) = run_biome_check_on_slot(&slot.repo_dir, &written_strings) {
-            let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
-            return fail_apply(
-                "biome-check",
-                vec![biome_err],
-                slot_used,
-                lint_ms,
-                0.0,
-                0.0,
-                total_t0,
-            );
-        }
-        verified_stages.push("biome-check".to_string());
-
-        if let Some(matcher) = &state.eslint_matcher {
-            if let Err(eslint_err) = run_scoped_eslint_on_slot(&slot.repo_dir, matcher, &written_strings)
-            {
-                let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
-                return fail_apply(
-                    "eslint",
-                    vec![eslint_err],
-                    slot_used,
-                    lint_ms,
-                    0.0,
-                    0.0,
-                    total_t0,
-                );
-            }
-            verified_stages.push("eslint".to_string());
-        }
+    if let Err((stage, err)) = run_slot_linters_and_formatters(
+        state,
+        &slot.repo_dir,
+        &written_strings,
+        false,
+        &mut verified_stages,
+    ) {
+        let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
+        return fail_apply(stage, vec![err], slot_used, lint_ms, 0.0, 0.0, total_t0);
     }
 
-    // Read back Biome-formatted/fixed buffers from `slot.repo_dir`
+    // Read back formatted/fixed buffers from `slot.repo_dir`
     for (rel_str, _) in &written_strings {
         let rel_pb = PathBuf::from(rel_str);
         let text = fs::read_to_string(slot.repo_dir.join(&rel_pb)).unwrap_or_default();
@@ -717,7 +1503,7 @@ fn execute_apply(
             }
         };
 
-    let tx_touched_set: std::collections::BTreeSet<&Path> = formatted_pairs
+    let tx_touched_set: BTreeSet<&Path> = formatted_pairs
         .iter()
         .map(|(p, _)| p.as_path())
         .chain(deleted_rel_paths.iter().map(|p| p.as_path()))
@@ -794,6 +1580,31 @@ fn execute_apply(
         verified_stages.push("tests:all".to_string());
     }
 
+    if dry_run {
+        let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+        return ApplyResponse {
+            ok: true,
+            stage_failed: None,
+            errors: Vec::new(),
+            slot_used,
+            verified_stages,
+            affected_specs_run: impact.affected_specs,
+            passed_tests: outcome.passed_tests,
+            tree_sha: None,
+            commit_sha: None,
+            branch: None,
+            formatted_files,
+            deleted_files: deleted_strings,
+            timings: ApplyTimings {
+                lint_ms,
+                typecheck_ms,
+                specs_ms,
+                git_receipt_ms: 0.0,
+                total_ms,
+            },
+        };
+    }
+
     // 8. Compute TreeSHA, record stage-scoped receipts, and promote OR commit branch ref!
     let git_t0 = Instant::now();
     let written_only_pb: Vec<PathBuf> = formatted_pairs.iter().map(|(p, _)| p.clone()).collect();
@@ -843,7 +1654,7 @@ fn execute_apply(
                             .db
                             .lock()
                             .unwrap()
-                            .verified_stages(&pre_sha, &state.lockfile_sha)
+                            .verified_stages(&pre_sha, &lockfile_sha)
                             .ok()
                     })
                     .unwrap_or_default();
@@ -860,10 +1671,8 @@ fn execute_apply(
             }
 
             let (combined_written, combined_deleted) = if let Some(ld) = &live_dirty {
-                let mut w_set: std::collections::BTreeSet<PathBuf> =
-                    ld.present.iter().cloned().collect();
-                let mut d_set: std::collections::BTreeSet<PathBuf> =
-                    ld.deleted.iter().cloned().collect();
+                let mut w_set: BTreeSet<PathBuf> = ld.present.iter().cloned().collect();
+                let mut d_set: BTreeSet<PathBuf> = ld.deleted.iter().cloned().collect();
                 for d in &deleted_rel_paths {
                     w_set.remove(d);
                     d_set.insert(d.clone());
@@ -932,7 +1741,7 @@ fn execute_apply(
         let db = state.db.lock().unwrap();
         let _ = db.record_stage_receipts(
             &tree_sha,
-            &state.lockfile_sha,
+            &lockfile_sha,
             &verified_stages,
             impact.affected_specs.len(),
         );
@@ -965,6 +1774,385 @@ fn execute_apply(
             total_ms,
         },
     }
+}
+
+fn head_tree_sha(git_paths: &GitPaths) -> Result<String, String> {
+    let out = Command::new("/usr/bin/git")
+        .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .args(["rev-parse", "HEAD^{tree}"])
+        .output()
+        .map_err(|e| format!("git rev-parse HEAD^{{tree}} failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn execute_verify_worktree(state: &DaemonState) -> ApplyResponse {
+    let resp = execute_verify_worktree_inner(state);
+    record_apply_response_metric(state, "verify_worktree", &resp);
+    resp
+}
+
+fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
+    let total_t0 = Instant::now();
+    refresh_repo_state_if_stale(state);
+    let repo_root = state.git_paths.worktree_root.as_path();
+    let lockfile_sha = state.lockfile_sha.lock().unwrap().clone();
+
+    let dirty = match list_worktree_dirty_paths(&state.git_paths) {
+        Ok(d) => d,
+        Err(e) => return fail_apply("git_status", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+    };
+
+    if dirty.present.is_empty() && dirty.deleted.is_empty() {
+        let git_t0 = Instant::now();
+        let tree_sha = match head_tree_sha(&state.git_paths) {
+            Ok(s) => s,
+            Err(e) => return fail_apply("git_tree", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+        };
+        let verified_stages = state
+            .db
+            .lock()
+            .unwrap()
+            .verified_stages(&tree_sha, &lockfile_sha)
+            .unwrap_or_default();
+        let git_receipt_ms = git_t0.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+        return ApplyResponse {
+            ok: true,
+            stage_failed: None,
+            errors: Vec::new(),
+            slot_used: 0,
+            verified_stages,
+            affected_specs_run: Vec::new(),
+            passed_tests: 0,
+            tree_sha: Some(tree_sha),
+            commit_sha: None,
+            branch: None,
+            formatted_files: Vec::new(),
+            deleted_files: Vec::new(),
+            timings: ApplyTimings {
+                lint_ms: 0.0,
+                typecheck_ms: 0.0,
+                specs_ms: 0.0,
+                git_receipt_ms,
+                total_ms,
+            },
+        };
+    }
+
+    let mut present_text_files: Vec<(String, String)> = Vec::with_capacity(dirty.present.len());
+    let mut all_seed_paths: Vec<String> = Vec::with_capacity(dirty.present.len() + dirty.deleted.len());
+    let mut dirty_spec_files: Vec<String> = Vec::new();
+    for rel in &dirty.present {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if is_test_file_path(&rel_str) {
+            dirty_spec_files.push(rel_str.clone());
+        }
+        all_seed_paths.push(rel_str.clone());
+        if let Ok(content) = fs::read_to_string(repo_root.join(rel)) {
+            present_text_files.push((rel_str, content));
+        }
+    }
+    let deleted_strings: Vec<String> = dirty
+        .deleted
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+    for d in &deleted_strings {
+        if !all_seed_paths.contains(d) {
+            all_seed_paths.push(d.clone());
+        }
+    }
+
+    // 1. Synchronous `<1ms` invariant pre_checks
+    let inv_errors = state
+        .invariants
+        .lock()
+        .unwrap()
+        .check_files(&present_text_files);
+    if !inv_errors.is_empty() {
+        return fail_apply("guardrails", inv_errors, 0, 0.0, 0.0, 0.0, total_t0);
+    }
+
+    // 2. Compute impact plan BEFORE re-indexing so deleted files pull in importers
+    let mut impact = match state
+        .db
+        .lock()
+        .unwrap()
+        .pipe_impact(&state.ws_meta, &all_seed_paths)
+    {
+        Ok(plan) => plan,
+        Err(e) => return fail_apply("spec_graph", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+    };
+    for sp in dirty_spec_files {
+        if !impact.affected_specs.contains(&sp) {
+            impact.affected_specs.push(sp);
+        }
+    }
+
+    let mut verified_stages: Vec<String> = Vec::new();
+
+    // 3. Stage all dirty present & deleted files into an isolated CoW slot
+    let mut slot = state.slots.acquire();
+    let slot_used = slot.slot_id;
+    let invalidated = match slot.stage_mutations(repo_root, Some(&dirty), &[], &[]) {
+        Ok(inv) => inv,
+        Err(e) => return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0),
+    };
+
+    // 4. Run check-only formatters + linters so slot TreeSHA matches human working tree verbatim
+    let lint_t0 = Instant::now();
+    if let Err((stage, err)) = run_slot_linters_and_formatters(
+        state,
+        &slot.repo_dir,
+        &present_text_files,
+        true,
+        &mut verified_stages,
+    ) {
+        let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
+        return fail_apply(stage, vec![err], slot_used, lint_ms, 0.0, 0.0, total_t0);
+    }
+    let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 5. Route typegen + warm tsserver check
+    let ts_t0 = Instant::now();
+    let mut all_changed_pb: Vec<PathBuf> = dirty.present.clone();
+    all_changed_pb.extend(dirty.deleted.clone());
+
+    let mut ts_overrides: Vec<(PathBuf, String)> = present_text_files
+        .iter()
+        .map(|(p, c)| (PathBuf::from(p), c.clone()))
+        .collect();
+    match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
+        Ok(gen_files) => {
+            let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
+            slot.track_generated_paths(&paths);
+            ts_overrides.extend(gen_files);
+        }
+        Err(e) => {
+            return fail_apply(
+                "typegen",
+                vec![e],
+                slot_used,
+                lint_ms,
+                ts_t0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+                total_t0,
+            );
+        }
+    }
+
+    let mut check_cone = impact.affected_sources.clone();
+    check_cone.extend(impact.affected_specs.clone());
+    let ts_errors = {
+        let mut ts = state.ts.lock().unwrap();
+        let _ = ts.reload_disk_files(&dirty.present, &dirty.deleted);
+        match ts.check_in_memory(&ts_overrides, &dirty.deleted, &check_cone) {
+            Ok(errs) => errs,
+            Err(e) => vec![e],
+        }
+    };
+    let typecheck_ms = ts_t0.elapsed().as_secs_f64() * 1000.0;
+
+    if !ts_errors.is_empty() {
+        return fail_apply(
+            "typecheck",
+            ts_errors,
+            slot_used,
+            lint_ms,
+            typecheck_ms,
+            0.0,
+            total_t0,
+        );
+    }
+    verified_stages.push("typecheck".to_string());
+
+    // 6. Run affected suites
+    let spec_t0 = Instant::now();
+    let spec_res = slot.run_specs(&invalidated, &impact.affected_specs);
+    let specs_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let outcome = match spec_res {
+        Ok(o) => o,
+        Err(e) => {
+            return fail_apply(
+                "specs_runner",
+                vec![e],
+                slot_used,
+                lint_ms,
+                typecheck_ms,
+                specs_ms,
+                total_t0,
+            );
+        }
+    };
+
+    if !outcome.ok {
+        return fail_apply(
+            "specs",
+            outcome.failures,
+            slot_used,
+            lint_ms,
+            typecheck_ms,
+            specs_ms,
+            total_t0,
+        );
+    }
+    verified_stages.push("tests:affected".to_string());
+    if impact.run_all_suites {
+        verified_stages.push("tests:all".to_string());
+    }
+
+    // 7. Compute exact working-tree TreeSHA and stamp receipts on `(tree_sha, lockfile_sha)`
+    let git_t0 = Instant::now();
+    let tree_sha = {
+        let _guard = state.promote_lock.lock().unwrap();
+        match compute_sandbox_tree_sha(
+            &state.git_paths,
+            &slot.repo_dir,
+            &slot.slot_dir,
+            &dirty.present,
+            &dirty.deleted,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                return fail_apply(
+                    "git_tree",
+                    vec![e],
+                    slot_used,
+                    lint_ms,
+                    typecheck_ms,
+                    specs_ms,
+                    total_t0,
+                );
+            }
+        }
+    };
+
+    {
+        let db = state.db.lock().unwrap();
+        let _ = db.record_stage_receipts(
+            &tree_sha,
+            &lockfile_sha,
+            &verified_stages,
+            impact.affected_specs.len(),
+        );
+        let _ = index_repository(repo_root, &db);
+    }
+
+    let git_receipt_ms = git_t0.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+
+    ApplyResponse {
+        ok: true,
+        stage_failed: None,
+        errors: Vec::new(),
+        slot_used,
+        verified_stages,
+        affected_specs_run: impact.affected_specs,
+        passed_tests: outcome.passed_tests,
+        tree_sha: Some(tree_sha),
+        commit_sha: None,
+        branch: None,
+        formatted_files: Vec::new(),
+        deleted_files: deleted_strings,
+        timings: ApplyTimings {
+            lint_ms,
+            typecheck_ms,
+            specs_ms,
+            git_receipt_ms,
+            total_ms,
+        },
+    }
+}
+
+fn execute_status(state: &DaemonState) -> StatusResponse {
+    let (indexed_specs, metrics) = {
+        let db = state.db.lock().unwrap();
+        let specs = db.all_indexed_specs().map(|v| v.len()).unwrap_or(0);
+        let summary = db.query_metrics_summary().unwrap_or_default();
+        (specs, summary)
+    };
+
+    StatusResponse {
+        ok: true,
+        pid: std::process::id(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        worktree_root: state
+            .git_paths
+            .worktree_root
+            .to_string_lossy()
+            .into_owned(),
+        graph_db_path: state
+            .git_paths
+            .graph_db_path()
+            .to_string_lossy()
+            .into_owned(),
+        shared_db_path: state
+            .git_paths
+            .shared_db_path()
+            .to_string_lossy()
+            .into_owned(),
+        runner_backend: if state.ws_meta.is_bun_runner {
+            "bun".to_string()
+        } else {
+            "vitest".to_string()
+        },
+        slot_count: state.slot_count,
+        indexed_specs,
+        metrics,
+    }
+}
+
+fn estimate_saved_ms(
+    ok: bool,
+    stage_failed: Option<&str>,
+    elapsed_ms: f64,
+    specs_run: usize,
+) -> f64 {
+    // Conservative cold-run baseline estimate minus warm elapsed_ms
+    if ok {
+        (3500.0 + (specs_run as f64) * 400.0 - elapsed_ms).max(0.0)
+    } else if matches!(
+        stage_failed,
+        Some(
+            "path"
+                | "patch"
+                | "guardrails"
+                | "biome-check"
+                | "prettier"
+                | "oxlint"
+                | "eslint"
+                | "typegen"
+                | "typecheck"
+        )
+    ) {
+        (2500.0 - elapsed_ms).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn record_apply_response_metric(state: &DaemonState, op: &str, resp: &ApplyResponse) {
+    let specs_run = resp.affected_specs_run.len();
+    let saved_ms = estimate_saved_ms(
+        resp.ok,
+        resp.stage_failed.as_deref(),
+        resp.timings.total_ms,
+        specs_run,
+    );
+    let _ = state.db.lock().unwrap().record_tx_metric(
+        op,
+        resp.ok,
+        resp.stage_failed.as_deref(),
+        resp.timings.total_ms,
+        saved_ms,
+        specs_run,
+    );
 }
 
 impl StateDb {
@@ -1009,7 +2197,99 @@ fn fail_apply(
     }
 }
 
+fn has_biome_config(slot_repo: &Path) -> bool {
+    slot_repo.join("biome.json").is_file() || slot_repo.join("biome.jsonc").is_file()
+}
+
+fn has_prettier_config(slot_repo: &Path) -> bool {
+    const PRETTIER_CONFIGS: &[&str] = &[
+        ".prettierrc",
+        ".prettierrc.json",
+        ".prettierrc.yml",
+        ".prettierrc.yaml",
+        ".prettierrc.json5",
+        ".prettierrc.js",
+        ".prettierrc.cjs",
+        ".prettierrc.mjs",
+        ".prettierrc.ts",
+        ".prettierrc.cts",
+        ".prettierrc.mts",
+        "prettier.config.js",
+        "prettier.config.cjs",
+        "prettier.config.mjs",
+        "prettier.config.ts",
+        "prettier.config.cts",
+        "prettier.config.mts",
+    ];
+    if PRETTIER_CONFIGS
+        .iter()
+        .any(|f| slot_repo.join(f).is_file())
+    {
+        return true;
+    }
+    if let Ok(raw) = fs::read_to_string(slot_repo.join("package.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return val.get("prettier").is_some();
+        }
+    }
+    false
+}
+
+fn run_slot_linters_and_formatters(
+    state: &DaemonState,
+    slot_repo: &Path,
+    files: &[(String, String)],
+    check_only: bool,
+    verified_stages: &mut Vec<String>,
+) -> Result<(), (&'static str, String)> {
+    let _permit = state.fmt_sem.acquire();
+    if has_biome_config(slot_repo) {
+        let res = if check_only {
+            run_biome_on_slot(slot_repo, files, false)
+        } else {
+            run_biome_check_on_slot(slot_repo, files)
+        };
+        if let Err(err) = res {
+            return Err(("biome-check", err));
+        }
+        verified_stages.push("biome-check".to_string());
+    } else {
+        match run_prettier_on_slot(slot_repo, files, check_only) {
+            Ok(true) => verified_stages.push("prettier".to_string()),
+            Ok(false) => {}
+            Err(err) => return Err(("prettier", err)),
+        }
+    }
+
+    match run_oxlint_on_slot(slot_repo, files) {
+        Ok(true) => verified_stages.push("oxlint".to_string()),
+        Ok(false) => {}
+        Err(err) => return Err(("oxlint", err)),
+    }
+
+    if let Some(matcher) = &state.eslint_matcher {
+        if let Err(err) = run_scoped_eslint_on_slot(slot_repo, matcher, files) {
+            return Err(("eslint", err));
+        }
+        verified_stages.push("eslint".to_string());
+    }
+
+    Ok(())
+}
+
 fn run_biome_check_on_slot(slot_repo: &Path, written: &[(String, String)]) -> Result<(), String> {
+    run_biome_on_slot(slot_repo, written, true)
+}
+
+fn run_biome_on_slot(
+    slot_repo: &Path,
+    written: &[(String, String)],
+    write: bool,
+) -> Result<(), String> {
+    if !has_biome_config(slot_repo) {
+        return Ok(());
+    }
+
     let targets: Vec<&str> = written
         .iter()
         .map(|(p, _)| p.as_str())
@@ -1035,9 +2315,13 @@ fn run_biome_check_on_slot(slot_repo: &Path, written: &[(String, String)]) -> Re
     };
 
     let mut cmd = Command::new(biome_bin);
-    cmd.current_dir(slot_repo)
-        .args(["check", "--write", "--no-errors-on-unmatched"])
-        .args(&targets);
+    cmd.current_dir(slot_repo);
+    if write {
+        cmd.args(["check", "--write", "--no-errors-on-unmatched"]);
+    } else {
+        cmd.args(["check", "--no-errors-on-unmatched"]);
+    }
+    cmd.args(&targets);
     for (k, _) in std::env::vars() {
         if k.starts_with("GIT_") {
             cmd.env_remove(k);
@@ -1054,6 +2338,116 @@ fn run_biome_check_on_slot(slot_repo: &Path, written: &[(String, String)]) -> Re
         return Err(diag.trim().to_string());
     }
     Ok(())
+}
+
+fn run_prettier_on_slot(
+    slot_repo: &Path,
+    written: &[(String, String)],
+    check_only: bool,
+) -> Result<bool, String> {
+    if has_biome_config(slot_repo) || !has_prettier_config(slot_repo) {
+        return Ok(false);
+    }
+    let prettier_bin = slot_repo.join("node_modules/.bin/prettier");
+    if !prettier_bin.is_file() {
+        return Ok(false);
+    }
+
+    let targets: Vec<&str> = written
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .filter(|p| {
+            p.ends_with(".ts")
+                || p.ends_with(".tsx")
+                || p.ends_with(".js")
+                || p.ends_with(".jsx")
+                || p.ends_with(".mjs")
+                || p.ends_with(".cjs")
+                || p.ends_with(".json")
+                || p.ends_with(".css")
+                || p.ends_with(".scss")
+                || p.ends_with(".md")
+                || p.ends_with(".yaml")
+                || p.ends_with(".yml")
+                || p.ends_with(".html")
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(true);
+    }
+
+    let mut cmd = Command::new(prettier_bin);
+    cmd.current_dir(slot_repo)
+        .args([if check_only { "--check" } else { "--write" }, "--ignore-unknown"])
+        .args(&targets);
+    for (k, _) in std::env::vars() {
+        if k.starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+
+    let out = cmd.output().map_err(|e| format!("prettier spawn: {e}"))?;
+    if !out.status.success() {
+        let diag = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return Err(diag.trim().to_string());
+    }
+    Ok(true)
+}
+
+fn run_oxlint_on_slot(
+    slot_repo: &Path,
+    written: &[(String, String)],
+) -> Result<bool, String> {
+    if !slot_repo.join(".oxlintrc.json").is_file() {
+        return Ok(false);
+    }
+    let oxlint_bin = slot_repo.join("node_modules/.bin/oxlint");
+    if !oxlint_bin.is_file() {
+        return Ok(false);
+    }
+
+    let targets: Vec<&str> = written
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .filter(|p| {
+            p.ends_with(".ts")
+                || p.ends_with(".tsx")
+                || p.ends_with(".js")
+                || p.ends_with(".jsx")
+                || p.ends_with(".mjs")
+                || p.ends_with(".cjs")
+                || p.ends_with(".mts")
+                || p.ends_with(".cts")
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(true);
+    }
+
+    let mut cmd = Command::new(oxlint_bin);
+    cmd.current_dir(slot_repo)
+        .args(["-c", ".oxlintrc.json"])
+        .args(&targets);
+    for (k, _) in std::env::vars() {
+        if k.starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+
+    let out = cmd.output().map_err(|e| format!("oxlint spawn: {e}"))?;
+    if !out.status.success() {
+        let diag = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return Err(diag.trim().to_string());
+    }
+    Ok(true)
 }
 
 fn build_eslint_matcher(repo_root: &Path) -> Option<GlobSet> {
@@ -1115,7 +2509,7 @@ fn run_scoped_eslint_on_slot(
     let eslint_bin = slot_repo.join("node_modules/.bin/eslint");
     let mut cmd = Command::new(eslint_bin);
     cmd.current_dir(slot_repo)
-        .arg("--no-warn-ignored")
+        .args(["--no-warn-ignored", "--no-error-on-unmatched-pattern"])
         .args(&targets);
     for (k, _) in std::env::vars() {
         if k.starts_with("GIT_") {
@@ -1133,4 +2527,452 @@ fn run_scoped_eslint_on_slot(
         return Err(diag.trim().to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_safe_rel_path_accepts_and_normalizes() {
+        assert_eq!(
+            validate_safe_rel_path("src/billing/tax.ts").unwrap(),
+            "src/billing/tax.ts"
+        );
+        assert_eq!(
+            validate_safe_rel_path("./src/billing/tax.ts").unwrap(),
+            "src/billing/tax.ts"
+        );
+        assert_eq!(
+            validate_safe_rel_path("././src/./tax.ts").unwrap(),
+            "src/tax.ts"
+        );
+        assert_eq!(validate_safe_rel_path(".gitignore").unwrap(), ".gitignore");
+        assert_eq!(
+            validate_safe_rel_path(".github/workflows/ci.yml").unwrap(),
+            ".github/workflows/ci.yml"
+        );
+    }
+
+    #[test]
+    fn test_validate_safe_rel_path_rejects_unsafe_inputs() {
+        for bad in [
+            "",
+            ".",
+            "./",
+            "./.",
+            "/etc/passwd",
+            "//etc/passwd",
+            "\\windows\\system32",
+            "C:/Users/alice/file.ts",
+            "C:\\Users\\alice\\file.ts",
+            "d:relative.ts",
+            "..",
+            "../outside.ts",
+            "src/../../outside.ts",
+            "src/..\\outside.ts",
+            "src/foo\0bar.ts",
+            ".git",
+            ".git/config",
+            "./.git/HEAD",
+            "packages/sub/.git/hooks/pre-commit",
+            ".git\\config",
+        ] {
+            assert!(
+                validate_safe_rel_path(bad).is_err(),
+                "expected rejection for unsafe path: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_apply_single_hunk_tier1_exact_and_ambiguous() {
+        let buf = "const a = 1;\nconst b = 2;\nconst c = 3;\n";
+        let patch = HunkPatch {
+            old: "const b = 2;".to_string(),
+            new: "const b = 42;".to_string(),
+        };
+        let out = apply_single_hunk(buf, &patch, "src/a.ts", 0).unwrap();
+        assert_eq!(out, "const a = 1;\nconst b = 42;\nconst c = 3;\n");
+
+        let dup_buf = "const x = 1;\nconst x = 1;\n";
+        let dup_patch = HunkPatch {
+            old: "const x = 1;".to_string(),
+            new: "const x = 2;".to_string(),
+        };
+        let err = apply_single_hunk(dup_buf, &dup_patch, "src/dup.ts", 0).unwrap_err();
+        assert!(err.contains("matched 2 locations"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn test_apply_single_hunk_tier2_crlf_normalization_restores_crlf() {
+        let crlf_buf = "export function add(a: number, b: number) {\r\n  return a + b;\r\n}\r\n";
+        let lf_patch = HunkPatch {
+            old: "export function add(a: number, b: number) {\n  return a + b;\n}".to_string(),
+            new: "export function add(a: number, b: number) {\n  return a + b + 1;\n}".to_string(),
+        };
+        let out = apply_single_hunk(crlf_buf, &lf_patch, "src/math.ts", 0).unwrap();
+        assert_eq!(
+            out,
+            "export function add(a: number, b: number) {\r\n  return a + b + 1;\r\n}\r\n"
+        );
+
+        // Opposite direction: LF file patched with CRLF old/new keeps LF
+        let lf_buf = "line1\nline2\nline3\n";
+        let crlf_patch = HunkPatch {
+            old: "line1\r\nline2".to_string(),
+            new: "line1\r\nlineTwo".to_string(),
+        };
+        let out_lf = apply_single_hunk(lf_buf, &crlf_patch, "src/lf.ts", 0).unwrap();
+        assert_eq!(out_lf, "line1\nlineTwo\nline3\n");
+    }
+
+    #[test]
+    fn test_apply_single_hunk_tier3_trailing_whitespace_unique_and_ambiguous() {
+        let buf = "function calc() {   \n  const total = 10; \t\n  return total;\n}\n";
+        let patch = HunkPatch {
+            old: "function calc() {\n  const total = 10;\n  return total;".to_string(),
+            new: "function calc() {\n  const total = 20;\n  return total;".to_string(),
+        };
+        let out = apply_single_hunk(buf, &patch, "src/calc.ts", 0).unwrap();
+        assert_eq!(
+            out,
+            "function calc() {\n  const total = 20;\n  return total;\n}\n"
+        );
+
+        // Tier 3 with CRLF + trailing whitespace preserves CRLF
+        let crlf_ws = "a   \r\nb\r\nc\r\n";
+        let p_ws = HunkPatch {
+            old: "a\nb".to_string(),
+            new: "x\ny".to_string(),
+        };
+        let out_crlf = apply_single_hunk(crlf_ws, &p_ws, "src/ws.ts", 0).unwrap();
+        assert_eq!(out_crlf, "x\r\ny\r\nc\r\n");
+
+        // Tier 3 rejects ambiguous matches
+        let ambig_buf = "foo  \nbar\nbaz\nfoo\t\nbar\n";
+        let ambig_patch = HunkPatch {
+            old: "foo\nbar".to_string(),
+            new: "qux\nbar".to_string(),
+        };
+        let err = apply_single_hunk(ambig_buf, &ambig_patch, "src/ambig.ts", 0).unwrap_err();
+        assert!(err.contains("matched 2 locations"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn test_apply_single_hunk_miss_reports_closest_lines_hint() {
+        let buf = [
+            "import { tax } from './tax';",
+            "",
+            "export function computeSubtotal(items: number[]) {",
+            "  let sum = 0;",
+            "  for (const item of items) {",
+            "    sum += item;",
+            "  }",
+            "  return sum;",
+            "}",
+            "",
+            "export const VERSION = 1;",
+        ]
+        .join("\n");
+
+        let miss = HunkPatch {
+            old: "export function computeSubtotal(items: number[]) {\n  return items.reduce((a, b) => a + b, 0);\n}".to_string(),
+            new: "export function computeSubtotal() { return 0; }".to_string(),
+        };
+        let err = apply_single_hunk(&buf, &miss, "src/subtotal.ts", 0).unwrap_err();
+        assert!(
+            err.contains("closest lines L3-L5:\n"),
+            "expected closest lines L3-L5 hint, got: {err}"
+        );
+        assert!(err.contains("computeSubtotal"), "expected snippet context: {err}");
+    }
+
+    #[test]
+    fn test_run_biome_check_skips_when_config_absent() {
+        let tmp = std::env::temp_dir().join(format!(
+            "txd_no_biome_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let written = vec![("src/a.ts".to_string(), "const   x=1".to_string())];
+        assert!(!has_biome_config(&tmp));
+        assert!(run_biome_check_on_slot(&tmp, &written).is_ok());
+        assert_eq!(run_prettier_on_slot(&tmp, &written, false).unwrap(), false);
+        assert_eq!(run_oxlint_on_slot(&tmp, &written).unwrap(), false);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_formatter_and_linter_auto_detection_rules() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "txd_fmt_detect_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let bin_dir = tmp.join("node_modules/.bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("src/a.ts"), "export const x = 1;\n").unwrap();
+
+        // Fake prettier records args to `prettier.args`; fake oxlint records args to `oxlint.args`
+        let prettier_bin = bin_dir.join("prettier");
+        fs::write(
+            &prettier_bin,
+            "#!/bin/sh\necho \"$@\" > prettier.args\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&prettier_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let oxlint_bin = bin_dir.join("oxlint");
+        fs::write(
+            &oxlint_bin,
+            "#!/bin/sh\necho \"$@\" > oxlint.args\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&oxlint_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let written = vec![("src/a.ts".to_string(), "export const x = 1;\n".to_string())];
+
+        // Without config files, neither Prettier nor Oxlint runs
+        assert_eq!(run_prettier_on_slot(&tmp, &written, false).unwrap(), false);
+        assert_eq!(run_oxlint_on_slot(&tmp, &written).unwrap(), false);
+
+        // Add `.prettierrc.json` -> Prettier runs `--write` and `--check`
+        fs::write(tmp.join(".prettierrc.json"), "{}").unwrap();
+        assert_eq!(run_prettier_on_slot(&tmp, &written, false).unwrap(), true);
+        assert!(
+            fs::read_to_string(tmp.join("prettier.args"))
+                .unwrap()
+                .contains("--write")
+        );
+        assert_eq!(run_prettier_on_slot(&tmp, &written, true).unwrap(), true);
+        assert!(
+            fs::read_to_string(tmp.join("prettier.args"))
+                .unwrap()
+                .contains("--check")
+        );
+
+        // Add `biome.jsonc` -> Prettier is suppressed when Biome config is present
+        fs::write(tmp.join("biome.jsonc"), "{}").unwrap();
+        assert!(has_biome_config(&tmp));
+        assert_eq!(run_prettier_on_slot(&tmp, &written, false).unwrap(), false);
+
+        // Add `.oxlintrc.json` -> Oxlint runs
+        fs::write(tmp.join(".oxlintrc.json"), "{}").unwrap();
+        assert_eq!(run_oxlint_on_slot(&tmp, &written).unwrap(), true);
+        assert!(
+            fs::read_to_string(tmp.join("oxlint.args"))
+                .unwrap()
+                .contains("src/a.ts")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_mutations_validates_paths_and_applies_fuzzy_hunks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "txd_resolve_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("src/a.ts"), "export const a = 1;  \r\nexport const b = 2;\r\n").unwrap();
+
+        // Rejects unsafe path in `path`, `from`, `to`
+        let bad_edit = FileEdit {
+            path: "../escape.ts".to_string(),
+            content: Some("x".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_mutations(&tmp, vec![bad_edit]).is_err());
+
+        let bad_git_rename = FileEdit {
+            from: Some("src/a.ts".to_string()),
+            to: Some(".git/hooks/pre-commit".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_mutations(&tmp, vec![bad_git_rename]).is_err());
+
+        // Rename + fuzzy Tier 3 hunk patch (CRLF + trailing whitespace) succeeds
+        let ok_rename = FileEdit {
+            from: Some("./src/a.ts".to_string()),
+            to: Some("./src/a_renamed.ts".to_string()),
+            patches: vec![HunkPatch {
+                old: "export const a = 1;\nexport const b = 2;".to_string(),
+                new: "export const a = 10;\nexport const b = 2;".to_string(),
+            }],
+            ..Default::default()
+        };
+        let (written, deleted) = resolve_mutations(&tmp, vec![ok_rename]).unwrap();
+        assert_eq!(deleted, vec!["src/a.ts"]);
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].0, "src/a_renamed.ts");
+        assert_eq!(
+            written[0].1,
+            "export const a = 10;\r\nexport const b = 2;\r\n"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_singleton_flock_blocks_duplicate_holder() {
+        let tmp = std::env::temp_dir().join(format!(
+            "txd_flock_{}_{}.lock",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let f1 = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&tmp)
+            .unwrap();
+        assert!(matches!(
+            flock_try_exclusive(&f1).unwrap(),
+            TryLockResult::Acquired
+        ));
+
+        let f2 = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&tmp)
+            .unwrap();
+        assert!(matches!(
+            flock_try_exclusive(&f2).unwrap(),
+            TryLockResult::WouldBlock
+        ));
+
+        drop(f1);
+        assert!(matches!(
+            flock_try_exclusive(&f2).unwrap(),
+            TryLockResult::Acquired
+        ));
+        drop(f2);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_capture_repo_fingerprint_detects_head_lockfile_and_invariants_changes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "txd_fp_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("/usr/bin/git")
+                .current_dir(&tmp)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&st.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@txd.local"]);
+        run_git(&["config", "user.name", "txd test"]);
+        fs::write(tmp.join("a.txt"), "v1\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let gp = GitPaths::resolve(&tmp).unwrap();
+        let fp1 = capture_repo_fingerprint(&gp);
+        assert_eq!(fp1.head_sha, head_commit_sha(&tmp));
+        assert!(fp1.lockfile_mtime_ns.is_none());
+        assert!(fp1.invariants_mtime_ns.is_none());
+
+        fs::write(tmp.join("bun.lock"), "lock-v1").unwrap();
+        fs::create_dir_all(tmp.join(".claude")).unwrap();
+        fs::write(tmp.join(".claude/invariants.yaml"), "modes: {}\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "add lock + inv"]);
+
+        let fp2 = capture_repo_fingerprint(&gp);
+        assert_ne!(fp1.head_sha, fp2.head_sha);
+        assert_eq!(fp2.head_sha, head_commit_sha(&tmp));
+        assert!(fp2.lockfile_mtime_ns.is_some());
+        assert!(fp2.invariants_mtime_ns.is_some());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_daemon_request_wire_deserialization() {
+        let v1: DaemonRequest =
+            serde_json::from_str(r#"{"op":"verify_worktree"}"#).unwrap();
+        assert!(matches!(v1, DaemonRequest::VerifyWorktree));
+
+        let v2: DaemonRequest = serde_json::from_str(r#"{"op":"status"}"#).unwrap();
+        assert!(matches!(v2, DaemonRequest::Status));
+
+        let v3: DaemonRequest = serde_json::from_str(
+            r#"{"op":"apply_dry_run","edits":[],"branch":null,"message":null,"agent_id":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(v3, DaemonRequest::ApplyDryRun { .. }));
+
+        // Wire compatibility: `{"op":"apply", ..., "dry_run": true}` still parses cleanly into Apply
+        let raw: serde_json::Value = serde_json::from_str(
+            r#"{"op":"apply","edits":[],"branch":null,"message":null,"agent_id":null,"dry_run":true}"#,
+        )
+        .unwrap();
+        assert_eq!(raw.get("dry_run").and_then(|b| b.as_bool()), Some(true));
+        let v4: DaemonRequest = serde_json::from_value(raw).unwrap();
+        assert!(matches!(v4, DaemonRequest::Apply { .. }));
+    }
+
+    #[test]
+    fn test_ping_version_handshake_on_unix_socket() {
+        let sock = PathBuf::from(format!("/tmp/txd_pv_{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv_handle = std::thread::spawn(move || {
+            // 1st connection: matching version
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = String::new();
+                let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut req);
+                let _ = write_json(
+                    &mut s,
+                    &serde_json::json!({
+                        "pong": true,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "pid": std::process::id(),
+                    }),
+                );
+            }
+            // 2nd connection: stale version
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = String::new();
+                let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut req);
+                let _ = write_json(
+                    &mut s,
+                    &serde_json::json!({
+                        "pong": true,
+                        "version": "0.0.1-stale",
+                        "pid": 99999,
+                    }),
+                );
+            }
+        });
+
+        assert!(daemon_version_matches(&sock));
+        assert!(!daemon_version_matches(&sock));
+
+        srv_handle.join().unwrap();
+        let _ = fs::remove_file(&sock);
+    }
 }
