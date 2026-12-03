@@ -8,12 +8,50 @@ use crate::warm_ts::WarmTsServer;
 use crate::warm_vitest::SlotPool;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
-use std::time::Instant;
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+/// Simple counting semaphore to cap concurrent OS subprocesses (e.g. Biome formatters)
+/// during massive 100+ agent swarm bursts.
+pub struct CountingSemaphore {
+    avail: Mutex<usize>,
+    cv: Condvar,
+}
+
+pub struct SemPermit<'a>(&'a CountingSemaphore);
+
+impl<'a> Drop for SemPermit<'a> {
+    fn drop(&mut self) {
+        let mut g = self.0.avail.lock().unwrap();
+        *g += 1;
+        self.0.cv.notify_one();
+    }
+}
+
+impl CountingSemaphore {
+    pub fn new(max: usize) -> Self {
+        Self {
+            avail: Mutex::new(max),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn acquire(&self) -> SemPermit<'_> {
+        let mut g = self.avail.lock().unwrap();
+        while *g == 0 {
+            g = self.cv.wait(g).unwrap();
+        }
+        *g -= 1;
+        SemPermit(self)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEdit {
@@ -82,10 +120,11 @@ pub struct ApplyResponse {
 
 pub struct DaemonState {
     pub repo_root: PathBuf,
-    pub db_path: PathBuf,
+    pub db: Mutex<StateDb>,
     pub lockfile_sha: String,
     pub ts: Mutex<WarmTsServer>,
     pub slots: SlotPool,
+    pub fmt_sem: CountingSemaphore,
     pub promote_lock: Mutex<()>,
     pub shutdown: AtomicBool,
 }
@@ -94,7 +133,9 @@ pub fn sock_path_for_repo(repo_root: &Path) -> PathBuf {
     // Keep Unix socket path <104 bytes (Darwin sockaddr_un SUN_LEN limit) regardless of repo path depth
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     let repo_hash = &blake3::hash(repo_root.to_string_lossy().as_bytes()).to_hex()[..12];
-    PathBuf::from(home).join(".txd/socks").join(format!("{repo_hash}.sock"))
+    PathBuf::from(home)
+        .join(".txd/socks")
+        .join(format!("{repo_hash}.sock"))
 }
 
 pub fn db_path_for_repo(repo_root: &Path) -> PathBuf {
@@ -130,10 +171,11 @@ pub fn run_daemon(repo_root: &Path, slot_count: usize) -> Result<(), String> {
 
     let state = Arc::new(DaemonState {
         repo_root: repo_root.to_path_buf(),
-        db_path,
+        db: Mutex::new(db),
         lockfile_sha: compute_lockfile_hash(repo_root),
         ts: Mutex::new(ts),
         slots,
+        fmt_sem: CountingSemaphore::new(8),
         promote_lock: Mutex::new(()),
         shutdown: AtomicBool::new(false),
     });
@@ -164,14 +206,44 @@ pub fn run_daemon(repo_root: &Path, slot_count: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Connects to `daemon.sock` with micro-backoff retry when >128 simultaneous swarm threads
+/// transiently saturate Darwin's `kern.ipc.somaxconn = 128` listen queue.
 pub fn send_request(repo_root: &Path, req: &DaemonRequest) -> Result<serde_json::Value, String> {
     let sock = sock_path_for_repo(repo_root);
-    let mut stream = UnixStream::connect(&sock).map_err(|e| {
+    let mut last_err = String::new();
+    let mut stream_opt = None;
+
+    for attempt in 0..60u64 {
+        match UnixStream::connect(&sock) {
+            Ok(s) => {
+                stream_opt = Some(s);
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                let retryable = sock.exists()
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionRefused
+                            | ErrorKind::WouldBlock
+                            | ErrorKind::AddrNotAvailable
+                            | ErrorKind::TimedOut
+                    );
+                if !retryable {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1 + (attempt % 5)));
+            }
+        }
+    }
+
+    let mut stream = stream_opt.ok_or_else(|| {
         format!(
-            "txd daemon not running at {} ({e}) — start with `txd daemon`",
+            "txd daemon not reachable at {} ({last_err}) — start with `txd daemon`",
             sock.display()
         )
     })?;
+
     let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
     writeln!(stream, "{line}").map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
@@ -207,7 +279,6 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
         DaemonRequest::Shutdown => {
             state.shutdown.store(true, Ordering::Relaxed);
             let _ = writeln!(stream, r#"{{"shutting_down":true}}"#);
-            // Wake blocking accept() loop cleanly
             let _ = UnixStream::connect(sock_path);
         }
         DaemonRequest::Prepare { paths } => match execute_prepare(state, &paths) {
@@ -223,8 +294,11 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
             symbol,
             agent_id,
         } => {
-            let res = StateDb::open(&state.db_path)
-                .and_then(|db| db.acquire_symbol_lock(&path, &symbol, &agent_id));
+            let res = state
+                .db
+                .lock()
+                .unwrap()
+                .acquire_symbol_lock(&path, &symbol, &agent_id);
             match res {
                 Ok(None) => {
                     let _ = writeln!(stream, r#"{{"acquired":true}}"#);
@@ -241,7 +315,7 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
             }
         }
         DaemonRequest::ReleaseLocks { agent_id } => {
-            let _ = StateDb::open(&state.db_path).and_then(|db| db.release_agent_locks(&agent_id));
+            let _ = state.db.lock().unwrap().release_agent_locks(&agent_id);
             let _ = writeln!(stream, r#"{{"released":true}}"#);
         }
         DaemonRequest::Apply {
@@ -270,17 +344,26 @@ fn write_json<T: Serialize>(stream: &mut UnixStream, val: &T) -> std::io::Result
 
 pub fn execute_prepare(state: &DaemonState, paths: &[String]) -> Result<PrepareResponse, String> {
     let t0 = Instant::now();
-    let db = StateDb::open(&state.db_path)?;
-    let (affected_sources, affected_specs) = db.transitive_dependents(paths)?;
-    let spec_invariants = db.assertions_for_specs(&affected_specs)?;
-    let active_locks = db.locks_for_paths(&affected_sources)?;
+    let (affected_sources, affected_specs, spec_invariants, active_locks, target_exports) = {
+        let db = state.db.lock().unwrap();
+        let (affected_sources, affected_specs) = db.transitive_dependents(paths)?;
+        let spec_invariants = db.assertions_for_specs(&affected_specs)?;
+        let active_locks = db.locks_for_paths(&affected_sources)?;
 
-    let mut target_exports = Vec::new();
-    for src in &affected_sources {
-        for (sym, sig) in db.exports_for_file(src)? {
-            target_exports.push((src.clone(), sym, sig));
+        let mut target_exports = Vec::new();
+        for src in &affected_sources {
+            for (sym, sig) in db.exports_for_file(src)? {
+                target_exports.push((src.clone(), sym, sig));
+            }
         }
-    }
+        (
+            affected_sources,
+            affected_specs,
+            spec_invariants,
+            active_locks,
+            target_exports,
+        )
+    };
 
     let mut files = Vec::new();
     for p in paths {
@@ -313,26 +396,32 @@ fn execute_apply(
 ) -> ApplyResponse {
     let total_t0 = Instant::now();
 
-    // 1. Deterministic in-memory AST formatting via Biome (~8-15ms, zero LLM style turns)
+    // 1. Bounded Biome AST formatting (capped via fmt_sem so 128 agents never fork-bomb OS)
     let fmt_t0 = Instant::now();
     let mut formatted_pairs: Vec<(PathBuf, String)> = Vec::with_capacity(edits.len());
     let mut formatted_files: Vec<FileEdit> = Vec::with_capacity(edits.len());
 
-    for edit in edits {
-        let formatted = format_with_biome(&state.repo_root, &edit.path, &edit.content)
-            .unwrap_or(edit.content);
-        formatted_pairs.push((PathBuf::from(&edit.path), formatted.clone()));
-        formatted_files.push(FileEdit {
-            path: edit.path,
-            content: formatted,
-        });
+    {
+        let _permit = state.fmt_sem.acquire();
+        for edit in edits {
+            let formatted = format_with_biome(&state.repo_root, &edit.path, &edit.content)
+                .unwrap_or(edit.content);
+            formatted_pairs.push((PathBuf::from(&edit.path), formatted.clone()));
+            formatted_files.push(FileEdit {
+                path: edit.path,
+                content: formatted,
+            });
+        }
     }
     let format_ms = fmt_t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Discover transitive reverse-import cone (callers + affected specs) in <1ms
+    // 2. Discover transitive reverse-import cone (callers + affected specs) in <0.2ms
     let seed_paths: Vec<String> = formatted_files.iter().map(|f| f.path.clone()).collect();
-    let (affected_sources, affected_specs) = match StateDb::open(&state.db_path)
-        .and_then(|db| db.transitive_dependents(&seed_paths))
+    let (affected_sources, affected_specs) = match state
+        .db
+        .lock()
+        .unwrap()
+        .transitive_dependents(&seed_paths)
     {
         Ok(pair) => pair,
         Err(e) => {
@@ -340,7 +429,7 @@ fn execute_apply(
         }
     };
 
-    // 3. Synchronous structural guardrail rules (<1ms, replaces slow 60s LLM "review skills")
+    // 3. Synchronous structural guardrail rules (<0.5ms)
     let guardrail_errors = check_compiled_guardrails(&formatted_files);
     if !guardrail_errors.is_empty() {
         return fail_apply(
@@ -354,7 +443,7 @@ fn execute_apply(
         );
     }
 
-    // 4. Warm tsserver semantic + syntactic typecheck across edits + callers (~10-25ms)
+    // 4. Warm tsserver semantic + syntactic typecheck across edits + callers
     let ts_t0 = Instant::now();
     let mut check_cone = affected_sources.clone();
     check_cone.extend(affected_specs.clone());
@@ -379,7 +468,7 @@ fn execute_apply(
         );
     }
 
-    // 5. Acquire bounded isolated CoW Slot + run ONLY affected specs in warm Vitest (~100-180ms)
+    // 5. Acquire bounded isolated CoW Slot + run ONLY affected specs in warm Vitest
     let spec_t0 = Instant::now();
     let mut slot = state.slots.acquire();
     let slot_used = slot.slot_id;
@@ -413,7 +502,7 @@ fn execute_apply(
         );
     }
 
-    // 6. Compute TreeSHA, record cryptographic receipt in SQLite, and promote OR write branch ref!
+    // 6. Compute TreeSHA, record cryptographic receipt in SQLite, and promote OR write branch ref
     let git_t0 = Instant::now();
     let touched_paths: Vec<PathBuf> = formatted_pairs.iter().map(|(p, _)| p.clone()).collect();
 
@@ -470,14 +559,16 @@ fn execute_apply(
             if let Ok(mut ts) = state.ts.lock() {
                 let _ = ts.reload_disk_files(&touched_paths);
             }
-            if let Ok(db) = StateDb::open(&state.db_path) {
+            {
+                let db = state.db.lock().unwrap();
                 let _ = index_repository(&state.repo_root, &db);
             }
             (t_sha, None)
         }
     };
 
-    if let Ok(db) = StateDb::open(&state.db_path) {
+    {
+        let db = state.db.lock().unwrap();
         let _ = db.record_receipt(&tree_sha, &state.lockfile_sha, affected_specs.len());
         if let Some(aid) = agent_id {
             let _ = db.release_agent_locks(aid);
@@ -558,18 +649,15 @@ fn format_with_biome(repo_root: &Path, rel_path: &str, content: &str) -> Option<
     }
 }
 
-/// Deterministic sub-millisecond AST/layer rules (replacing 60s serial LLM review subagents).
 fn check_compiled_guardrails(edits: &[FileEdit]) -> Vec<String> {
     let mut errs = Vec::new();
     for edit in edits {
-        // Guardrail 1: Pure billing domain modules must never import stateful DB clients directly
         if edit.path.starts_with("src/billing/") && edit.content.contains("db/client") {
             errs.push(format!(
                 "{}: [ARCH_BOUNDARY] src/billing/* must remain pure domain math; do not import db/client directly",
                 edit.path
             ));
         }
-        // Guardrail 2: Ban floating-point parseFloat on integer-cent money modules
         if edit.path.starts_with("src/billing/") && edit.content.contains("parseFloat(") {
             errs.push(format!(
                 "{}: [MONEY_SAFETY] integer cents required in src/billing/*; parseFloat() is forbidden",

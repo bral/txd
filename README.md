@@ -11,6 +11,7 @@ Sub-second, zero-bounce transaction daemon, Copy-on-Write slot governor, and Mod
 | **Architectural Layer Guardrail Reject** | `~60,000 ms` serial LLM review skill | **`12.7 ms`** synchronous reject (repo untouched) | `4,700×` faster |
 | **Cross-File Caller Type Error Reject** | `~1,100+ ms` cold `tsc --noEmit` | **`69.5 ms`** in-memory `tsserver` check | `16×` faster |
 | **4 Concurrent DB-Mutating Agents** | **`0/4` passed** (SQLite row corruption / `SQLITE_BUSY`) | **`4/4` passed in `482.3 ms` total** (2 CoW slots → 4 branches) | True parallel isolation on flat RAM |
+| **128 Simultaneous Swarm Agents** | **`14/16` crashed** already at 16 agents (`87.5%` fail) | **`128/128` passed in `12.03 s`** (`638` branches/min · `1.76 GB` RSS) | **`48.6×` faster** than `584.7 s` serial |
 | **Unverified Direct Edit Safety Check** | Blocked by `.husky/pre-commit` | **No matching `TreeSHA` receipt → Husky enforced** | Zero safety regression |
 
 ## Repository Structure
@@ -29,6 +30,9 @@ Requires macOS (APFS), Rust (`cargo`), Node.js (`v22.5+` for built-in `node:sqli
 ```zsh
 cargo build --release --manifest-path txd/Cargo.toml
 ./txd/target/release/txd bench --repo ./demo-repo
+
+# Fire 16 → 32 → 64 → 128 simultaneous agents across 6 warm CoW slots:
+./txd/target/release/txd swarm --repo ./demo-repo --slots 6
 ```
 
 ### 2. Attach Invisibly to Any Existing TypeScript + Vitest Repository

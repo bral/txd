@@ -5,6 +5,7 @@ mod db;
 mod git_tree;
 mod mcp;
 mod spec_index;
+mod swarm;
 mod warm_ts;
 mod warm_vitest;
 
@@ -108,6 +109,17 @@ fn try_main() -> Result<(), String> {
         "bench" => {
             let exe = env::current_exe().map_err(|e| e.to_string())?;
             let report = bench::run_full_benchmark(&repo_root, &exe)?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        }
+        "swarm" => {
+            let exe = env::current_exe().map_err(|e| e.to_string())?;
+            let slots = parse_usize_flag(&args[2..], "--slots").unwrap_or(6);
+            let tiers = if let Some(n) = parse_usize_flag(&args[2..], "--agents") {
+                vec![n]
+            } else {
+                vec![16, 32, 64, 128]
+            };
+            let report = swarm::run_swarm_stress(&repo_root, &exe, slots, &tiers)?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
         _ => {
