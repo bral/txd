@@ -1,11 +1,15 @@
-use crate::daemon::{DaemonRequest, FileEdit, send_request, slots_root_for_repo, sock_path_for_repo};
+use crate::config::RepoConfig;
+use crate::daemon::{
+    DaemonRequest, runner_backend_label, send_request, slots_root_for_repo, sock_path_for_repo,
+};
 use crate::git_tree::GitPaths;
+use crate::spec_index::{RunnerKind, detect_test_runner_kind, discover_workspace_packages};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -52,124 +56,6 @@ pub enum HookWriteOutcome {
     InjectedHusky(PathBuf),
     CreatedGitHook(PathBuf),
     SkippedExisting(PathBuf),
-}
-
-// ============================================================================
-// Raw Daemon JSON IPC Bridge (Wave 1 -> Wave 2 typed upgrade)
-// ============================================================================
-
-/// Sends a raw JSON-line payload to the repository's `txd` daemon socket.
-/// When `autostart` is true and no daemon is listening yet, triggers auto-start via
-/// `DaemonRequest::Prepare { paths: vec![] }` (since `Ping` intentionally skips auto-start).
-// shortcut: raw JSON bridge while Wave 1 parallel branch adds VerifyWorktree/Status/ApplyDryRun to DaemonRequest; Wave 2 upgrades to typed variants.
-pub fn send_raw_daemon_json(
-    worktree_root: &Path,
-    payload: &Value,
-    autostart: bool,
-) -> Result<Value, String> {
-    let sock = sock_path_for_repo(worktree_root);
-    if autostart && UnixStream::connect(&sock).is_err() {
-        let _ = send_request(worktree_root, &DaemonRequest::Prepare { paths: vec![] })?;
-    }
-
-    let mut last_err = String::new();
-    let mut stream_opt = None;
-    for attempt in 0..60u64 {
-        match UnixStream::connect(&sock) {
-            Ok(s) => {
-                stream_opt = Some(s);
-                break;
-            }
-            Err(e) => {
-                last_err = e.to_string();
-                let retryable = sock.exists()
-                    && matches!(
-                        e.kind(),
-                        ErrorKind::ConnectionRefused
-                            | ErrorKind::WouldBlock
-                            | ErrorKind::AddrNotAvailable
-                            | ErrorKind::TimedOut
-                    );
-                if !retryable {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1 + (attempt % 5)));
-            }
-        }
-    }
-
-    let mut stream = stream_opt.ok_or_else(|| {
-        format!(
-            "txd daemon not reachable at {} ({last_err}) — start with `txd daemon`",
-            sock.display()
-        )
-    })?;
-
-    let line = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    writeln!(stream, "{line}").map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-
-    let mut reader = BufReader::new(stream);
-    let mut resp = String::new();
-    reader.read_line(&mut resp).map_err(|e| e.to_string())?;
-    let trimmed = resp.trim();
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(v) => Ok(v),
-        Err(_) if trimmed.contains("unknown variant") => Ok(json!({ "error": trimmed })),
-        Err(e) => Err(format!("invalid daemon JSON: {e}")),
-    }
-}
-
-pub fn is_unknown_variant_error(val: &Value) -> bool {
-    val.get("error")
-        .and_then(|e| e.as_str())
-        .is_some_and(|s| s.contains("unknown variant"))
-}
-
-pub fn send_verify_worktree(worktree_root: &Path) -> Result<Value, String> {
-    let resp = send_raw_daemon_json(worktree_root, &json!({ "op": "verify_worktree" }), true)?;
-    if is_unknown_variant_error(&resp) {
-        return Ok(json!({
-            "ok": false,
-            "unsupported": true,
-            "stage_failed": "unsupported_daemon",
-            "errors": [
-                "running txd daemon does not yet support `verify_worktree`; upgrade txd and restart with `txd shutdown`"
-            ]
-        }));
-    }
-    Ok(resp)
-}
-
-pub fn send_apply_dry_run(
-    worktree_root: &Path,
-    edits: Vec<FileEdit>,
-    branch: Option<String>,
-    message: Option<String>,
-    agent_id: Option<String>,
-) -> Result<Value, String> {
-    // Always use the explicit `apply_dry_run` op so an older daemon rejects it instead of mutating live disk.
-    let payload = json!({
-        "op": "apply_dry_run",
-        "edits": edits,
-        "branch": branch,
-        "message": message,
-        "agent_id": agent_id,
-        "dry_run": true
-    });
-    let resp = send_raw_daemon_json(worktree_root, &payload, true)?;
-    if is_unknown_variant_error(&resp) {
-        return Ok(json!({
-            "ok": false,
-            "dry_run": true,
-            "unsupported": true,
-            "stage_failed": "unsupported_daemon",
-            "errors": [
-                "running txd daemon does not yet support `apply_dry_run` (`--dry-run`); upgrade txd and restart with `txd shutdown`"
-            ]
-        }));
-    }
-    Ok(resp)
 }
 
 // ============================================================================
@@ -774,14 +660,26 @@ fn check_platform_cow(worktree_root: &Path) -> DoctorCheck {
     {
         let _ = worktree_root;
         let os = std::env::consts::OS;
-        let status = if os == "linux" { "warn" } else { "fail" };
-        DoctorCheck {
-            id: "platform_cow".to_string(),
-            label: "Platform & CoW".to_string(),
-            status: status.to_string(),
-            summary: format!("{os} ({arch}) — Darwin clonefile(2) unavailable"),
-            details: vec![],
-            hint: Some("txd CoW slots currently target macOS APFS clonefile(2)".to_string()),
+        if os == "linux" {
+            DoctorCheck {
+                id: "platform_cow".to_string(),
+                label: "Platform & CoW".to_string(),
+                status: "ok".to_string(),
+                summary: format!(
+                    "Linux ({arch}) — FICLONE ioctl reflinks with node_modules hardlink fallback"
+                ),
+                details: vec![],
+                hint: None,
+            }
+        } else {
+            DoctorCheck {
+                id: "platform_cow".to_string(),
+                label: "Platform & CoW".to_string(),
+                status: "warn".to_string(),
+                summary: format!("{os} ({arch}) — fallback hardlink/copy CoW backend"),
+                details: vec![],
+                hint: None,
+            }
         }
     }
 }
@@ -820,19 +718,17 @@ fn check_slot_volume(worktree_root: &Path, home: &Path) -> DoctorCheck {
         (Some(r), Some(t)) => DoctorCheck {
             id: "slot_volume".to_string(),
             label: "Slot Volume".to_string(),
-            status: "warn".to_string(),
+            status: "ok".to_string(),
             summary: format!(
-                "Cross-volume repo (dev={r}) vs {} (dev={t}) — external volume breaks APFS clonefile(2)",
+                "External volume (dev={r}) vs {} (dev={t}) — auto-routing slots to same-volume sibling",
                 probe_txd.display()
             ),
             details: vec![
                 format!("worktree_root: {} (dev={r})", worktree_root.display()),
                 format!("txd home     : {} (dev={t})", probe_txd.display()),
+                format!("slots root   : {}", slots_root_for_repo(worktree_root).display()),
             ],
-            hint: Some(
-                "Keep the repo on the same APFS volume as $HOME (or use same-volume sibling .txd-slots)"
-                    .to_string(),
-            ),
+            hint: None,
         },
         _ => DoctorCheck {
             id: "slot_volume".to_string(),
@@ -959,18 +855,7 @@ fn find_tsserver_comprehensive(repo_root: &Path) -> Option<PathBuf> {
         return Some(direct);
     }
 
-    // Check common workspace roots (`apps/*`, `packages/*`, `server`)
-    let mut search_roots = vec![repo_root.join("server")];
-    for group in ["apps", "packages"] {
-        if let Ok(entries) = fs::read_dir(repo_root.join(group)) {
-            for e in entries.flatten() {
-                if e.path().is_dir() {
-                    search_roots.push(e.path());
-                }
-            }
-        }
-    }
-    for dir in &search_roots {
+    for dir in discover_workspace_packages(repo_root) {
         let p = dir.join("node_modules/typescript/lib/tsserver.js");
         if p.is_file() {
             return Some(p);
@@ -998,16 +883,13 @@ fn discover_tsconfigs(repo_root: &Path) -> Vec<String> {
     if repo_root.join("tsconfig.json").is_file() {
         out.push("tsconfig.json".to_string());
     }
-    if repo_root.join("server/tsconfig.json").is_file() {
-        out.push("server/tsconfig.json".to_string());
-    }
-    for group in ["apps", "packages"] {
-        if let Ok(entries) = fs::read_dir(repo_root.join(group)) {
-            for e in entries.flatten() {
-                if e.path().join("tsconfig.json").is_file() {
-                    if let Ok(rel) = e.path().join("tsconfig.json").strip_prefix(repo_root) {
-                        out.push(rel.to_string_lossy().replace('\\', "/"));
-                    }
+    for dir in discover_workspace_packages(repo_root) {
+        let cfg = dir.join("tsconfig.json");
+        if cfg.is_file() {
+            if let Ok(rel) = cfg.strip_prefix(repo_root) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if !out.contains(&s) {
+                    out.push(s);
                 }
             }
         }
@@ -1104,8 +986,14 @@ fn check_linters_formatters(repo_root: &Path) -> DoctorCheck {
 
 fn check_test_runner(git_paths: &GitPaths) -> DoctorCheck {
     let repo_root = &git_paths.worktree_root;
+    let repo_cfg = RepoConfig::load(git_paths);
     let mut runners = Vec::new();
     let mut details = Vec::new();
+
+    if let RunnerKind::Custom(cmd) = detect_test_runner_kind(repo_root, &repo_cfg) {
+        runners.push("custom (txd.toml)");
+        details.push(format!("custom command: {cmd}"));
+    }
 
     if repo_root.join("scripts/run-tests.ts").is_file() {
         runners.push("bun (scripts/run-tests.ts)");
@@ -1286,7 +1174,7 @@ fn read_indexed_spec_counts(graph_db: &Path) -> (usize, usize) {
 // ============================================================================
 
 pub fn run_verify_cli(git_paths: &GitPaths, as_json: bool) -> Result<bool, String> {
-    let resp = send_verify_worktree(&git_paths.worktree_root)?;
+    let resp = send_request(&git_paths.worktree_root, &DaemonRequest::VerifyWorktree)?;
     let ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
 
     if as_json {
@@ -1351,15 +1239,19 @@ pub fn collect_status(git_paths: &GitPaths) -> Result<Value, String> {
     let running = send_request(&git_paths.worktree_root, &DaemonRequest::Ping).is_ok();
 
     let daemon_info = if running {
-        match send_raw_daemon_json(&git_paths.worktree_root, &json!({ "op": "status" }), false) {
-            Ok(v) if !is_unknown_variant_error(&v) && v.get("error").is_none() => v,
+        match send_request(&git_paths.worktree_root, &DaemonRequest::Status) {
+            Ok(v) if v.get("error").is_none() => v,
             _ => json!({ "alive": true, "legacy_daemon": true }),
         }
     } else {
         Value::Null
     };
 
-    let detected_runner = detect_runner_label(&git_paths.worktree_root);
+    let repo_cfg = RepoConfig::load(git_paths);
+    let detected_runner = runner_backend_label(&detect_test_runner_kind(
+        &git_paths.worktree_root,
+        &repo_cfg,
+    ));
     let receipts = read_receipt_stats(&git_paths.shared_db_path());
     let metrics = read_tx_metrics(&git_paths.shared_db_path())
         .or_else(|| read_tx_metrics(&git_paths.graph_db_path()))
@@ -1379,7 +1271,8 @@ pub fn collect_status(git_paths: &GitPaths) -> Result<Value, String> {
         "running": running,
         "socket": sock.display().to_string(),
         "runner": daemon_info
-            .get("runner")
+            .get("runner_backend")
+            .or_else(|| daemon_info.get("runner"))
             .and_then(|v| v.as_str())
             .unwrap_or(detected_runner),
         "daemon": daemon_info,
@@ -1587,39 +1480,6 @@ fn read_tx_metrics(db_path: &Path) -> Option<Value> {
         "total_ms": total_ms,
         "estimated_saved_ms": saved_ms
     }))
-}
-
-fn detect_runner_label(repo_root: &Path) -> &'static str {
-    if repo_root.join("scripts/run-tests.ts").is_file() || repo_root.join("bunfig.toml").is_file() {
-        return "bun";
-    }
-    if has_any_file(
-        repo_root,
-        &[
-            "vitest.config.ts",
-            "vitest.config.mts",
-            "vitest.config.js",
-            "vitest.config.mjs",
-        ],
-    ) {
-        return "vitest";
-    }
-    if has_any_file(repo_root, &["jest.config.ts", "jest.config.js", "jest.config.json"]) {
-        return "jest";
-    }
-    if let Ok(raw) = fs::read_to_string(repo_root.join("package.json")) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(t) = v["scripts"]["test"].as_str() {
-                if t.contains("bun") {
-                    return "bun";
-                }
-                if t.contains("vitest") {
-                    return "vitest";
-                }
-            }
-        }
-    }
-    "vitest"
 }
 
 fn format_duration_secs(secs: u64) -> String {

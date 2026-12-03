@@ -182,24 +182,6 @@ pub struct SlotWorker {
 }
 
 impl SlotWorker {
-    #[allow(dead_code)]
-    pub fn spawn(
-        live_repo: &Path,
-        slots_root: &Path,
-        slot_id: usize,
-        meta: &WorkspaceTestMeta,
-    ) -> Result<Self, String> {
-        let options = RunnerOptions {
-            runner: if meta.is_bun_runner {
-                RunnerKind::Bun
-            } else {
-                RunnerKind::Vitest
-            },
-            timeout: Duration::from_secs(90),
-        };
-        Self::spawn_with_options(live_repo, slots_root, slot_id, meta, &options)
-    }
-
     pub fn spawn_with_options(
         live_repo: &Path,
         slots_root: &Path,
@@ -1024,23 +1006,6 @@ impl<'a> Drop for SlotGuard<'a> {
 }
 
 impl SlotPool {
-    pub fn new(
-        live_repo: &Path,
-        slots_root: &Path,
-        count: usize,
-        meta: &WorkspaceTestMeta,
-    ) -> Result<Self, String> {
-        let options = RunnerOptions {
-            runner: if meta.is_bun_runner {
-                RunnerKind::Bun
-            } else {
-                RunnerKind::Vitest
-            },
-            timeout: Duration::from_secs(90),
-        };
-        Self::new_with_options(live_repo, slots_root, count, meta, &options)
-    }
-
     pub fn new_with_options(
         live_repo: &Path,
         slots_root: &Path,

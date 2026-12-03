@@ -73,7 +73,6 @@ impl StateDb {
             .map_err(|e| e.to_string())
     }
 
-    #[allow(dead_code)]
     pub fn clear_file_graph_entries(&self, rel_path: &str) -> Result<(), String> {
         self.graph
             .execute(

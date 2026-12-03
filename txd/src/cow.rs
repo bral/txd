@@ -167,7 +167,6 @@ fn path_has_node_modules(path: &Path) -> bool {
 
 /// Resolves a slots directory guaranteed to sit on the same filesystem volume as `worktree_root`
 /// so CoW clones never fail with `EXDEV` on external SSDs or separate mount points.
-#[allow(dead_code)]
 pub fn resolve_same_volume_slots_root(worktree_root: &Path) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     let default_base = PathBuf::from(home).join(".txd/slots");

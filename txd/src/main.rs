@@ -41,6 +41,10 @@ fn try_main() -> Result<(), String> {
             print_usage();
             return Ok(());
         }
+        "-V" | "--version" => {
+            println!("txd {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         "bench" => {
             let raw_repo = parse_raw_repo_dir(&args[2..])?;
             let exe = env::current_exe().map_err(|e| e.to_string())?;
@@ -125,7 +129,7 @@ fn try_main() -> Result<(), String> {
             }
         }
         "daemon" => {
-            let slots = parse_usize_flag(&args[2..], "--slots").unwrap_or(2);
+            let slots = parse_usize_flag(&args[2..], "--slots");
             run_daemon(&git_paths, slots)?;
         }
         "prepare" => {
@@ -145,25 +149,16 @@ fn try_main() -> Result<(), String> {
             let message = parse_str_flag(&args[2..], "--message");
             let agent_id = parse_str_flag(&args[2..], "--agent-id");
             let dry_run = has_flag(&args[2..], "--dry-run");
-            let resp = if dry_run {
-                cli_dx::send_apply_dry_run(
-                    &git_paths.worktree_root,
+            let resp = send_request(
+                &git_paths.worktree_root,
+                &DaemonRequest::Apply {
                     edits,
                     branch,
                     message,
                     agent_id,
-                )?
-            } else {
-                send_request(
-                    &git_paths.worktree_root,
-                    &DaemonRequest::Apply {
-                        edits,
-                        branch,
-                        message,
-                        agent_id,
-                    },
-                )?
-            };
+                    dry_run,
+                },
+            )?;
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             if resp.get("ok").and_then(|b| b.as_bool()) != Some(true) {
                 std::process::exit(2);

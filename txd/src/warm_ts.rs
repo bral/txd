@@ -28,7 +28,6 @@ pub struct WarmTsServer {
 impl WarmTsServer {
     /// Spawns a warm `tsserver` when TypeScript is installed in the repository, returning `None`
     /// cleanly on JS-only repositories without TypeScript.
-    #[allow(dead_code)]
     pub fn try_spawn_and_warm(repo_root: &Path) -> Option<Self> {
         find_tsserver_js(repo_root)?;
         match Self::spawn_and_warm(repo_root) {
@@ -600,7 +599,6 @@ pub fn maybe_run_route_typegen(
 /// Executes matching user-configured `CodegenRule` commands and built-in Next.js `next typegen`
 /// (when `next.config.*` exists, `tsconfig.json` references `.next/types`, and
 /// `app/**/{page,layout,route}.{ts,tsx}` changed), returning generated `.ts`/`.tsx` files.
-#[allow(dead_code)]
 pub fn run_configured_codegen(
     workspace_dir: &Path,
     touched_rel_paths: &[PathBuf],

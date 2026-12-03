@@ -184,6 +184,7 @@ pub fn run_swarm_stress(
                         branch: Some(branch_name),
                         message: Some(format!("feat(swarm): agent {agent_idx}/{n_agents}")),
                         agent_id: Some(format!("swarm-{n_agents}-{agent_idx}")),
+                        dry_run: false,
                     },
                 )?;
                 let resp: ApplyResponse =

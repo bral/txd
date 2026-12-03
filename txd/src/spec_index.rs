@@ -224,7 +224,6 @@ fn walk_candidate_dirs(
 /// Detects the effective test runner from explicit `RepoConfig` settings first, then auto-detects
 /// Bun (`scripts/run-tests.ts`, `bunfig.toml`, `package.json`), Jest (`jest.config.*`, `package.json`),
 /// defaulting to Vitest.
-#[allow(dead_code)]
 pub fn detect_test_runner_kind(repo_root: &Path, cfg: &RepoConfig) -> RunnerKind {
     match cfg.test.runner.trim().to_ascii_lowercase().as_str() {
         "vitest" => return RunnerKind::Vitest,
@@ -509,7 +508,6 @@ pub fn index_repository(repo_root: &Path, db: &StateDb) -> Result<(usize, usize)
 }
 
 /// Incrementally re-indexes a targeted set of modified/created files in the graph database.
-#[allow(dead_code)]
 pub fn update_files_in_graph(
     repo_root: &Path,
     db: &StateDb,
@@ -532,11 +530,10 @@ pub fn update_files_in_graph(
 
     for raw_rel in updated_rel_paths {
         let rel_str = raw_rel.replace('\\', "/");
-        // shortcut: StateDb lacks per-file graph deletion (`clear_file_graph_entries`) until
-        // Wave 2 merges db.rs; Wave 2 should clear stale rows for `rel_str` before re-inserting.
         if !is_indexable_code_file(&rel_str) {
             continue;
         }
+        db.clear_file_graph_entries(&rel_str)?;
         let _ = index_single_file(
             repo_root,
             db,
@@ -1393,7 +1390,7 @@ test("checks helper", () => {
         assert!(!plan_js.run_all_suites);
         assert_eq!(plan_js.affected_specs, vec!["apps/web/src/helper.test.js"]);
 
-        // Test incremental `update_files_in_graph` picks up newly added spec file
+        // Test incremental `update_files_in_graph` picks up newly added spec file and clears stale edges
         fs::write(
             repo.join("apps/web/src/extra.spec.mjs"),
             "import './helper.mjs';\nit('extra', () => { expect(1).toBe(1); });\n",
@@ -1413,6 +1410,26 @@ test("checks helper", () => {
                 "apps/web/src/helper.test.js"
             ]
         );
+
+        // Removing the import from `extra.spec.mjs` must drop the stale edge from the graph
+        fs::write(
+            repo.join("apps/web/src/extra.spec.mjs"),
+            "it('extra-renamed', () => { expect(2).toBe(2); });\n",
+        )
+        .unwrap();
+        update_files_in_graph(repo, &db, &["apps/web/src/extra.spec.mjs".to_string()]).unwrap();
+        let plan_js3 = compute_impact_plan(
+            &db,
+            &meta,
+            &["apps/web/src/helper.mjs".to_string()],
+        )
+        .unwrap();
+        assert_eq!(plan_js3.affected_specs, vec!["apps/web/src/helper.test.js"]);
+        let extra_assertions = db
+            .assertions_for_specs(&["apps/web/src/extra.spec.mjs".to_string()])
+            .unwrap();
+        assert_eq!(extra_assertions.len(), 1);
+        assert_eq!(extra_assertions[0].test_title, "extra-renamed");
 
         let _ = fs::remove_dir_all(&root);
     }

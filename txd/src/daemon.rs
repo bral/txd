@@ -1,4 +1,5 @@
-use crate::cow::promote_mutations_atomic;
+use crate::config::{LintConfig, RepoConfig};
+use crate::cow::{promote_mutations_atomic, resolve_same_volume_slots_root};
 use crate::db::{MetricsSummary, SpecAssertion, StateDb, SymbolLock, is_test_file_path};
 use crate::git_tree::{
     DirtyWorktreePaths, GitPaths, commit_sandbox_to_branch, compute_lockfile_hash,
@@ -6,10 +7,11 @@ use crate::git_tree::{
 };
 use crate::invariants::{InvariantEngine, InvariantGuidance};
 use crate::spec_index::{
-    WorkspaceTestMeta, compute_impact_plan, discover_workspace_meta, index_repository,
+    RunnerKind, WorkspaceTestMeta, compute_impact_plan, detect_test_runner_kind,
+    discover_workspace_meta, index_repository, update_files_in_graph,
 };
-use crate::warm_ts::{WarmTsServer, maybe_run_route_typegen};
-use crate::warm_vitest::SlotPool;
+use crate::warm_ts::{WarmTsServer, maybe_run_route_typegen, run_configured_codegen};
+use crate::warm_vitest::{RunnerOptions, SlotPool};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,12 +109,8 @@ pub enum DaemonRequest {
         branch: Option<String>,
         message: Option<String>,
         agent_id: Option<String>,
-    },
-    ApplyDryRun {
-        edits: Vec<FileEdit>,
-        branch: Option<String>,
-        message: Option<String>,
-        agent_id: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
     },
     VerifyWorktree,
     Status,
@@ -180,13 +178,15 @@ pub struct RepoFingerprint {
 
 pub struct DaemonState {
     pub git_paths: GitPaths,
+    pub repo_cfg: RepoConfig,
+    pub runner_kind: RunnerKind,
     pub db: Mutex<StateDb>,
     pub invariants: Mutex<InvariantEngine>,
     pub ws_meta: WorkspaceTestMeta,
     pub eslint_matcher: Option<GlobSet>,
     pub lockfile_sha: Mutex<String>,
     pub fingerprint: Mutex<RepoFingerprint>,
-    pub ts: Mutex<WarmTsServer>,
+    pub ts: Option<Mutex<WarmTsServer>>,
     pub slots: SlotPool,
     pub slot_count: usize,
     pub fmt_sem: CountingSemaphore,
@@ -195,6 +195,15 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub last_activity_ms: AtomicU64,
     pub in_flight: AtomicUsize,
+}
+
+pub fn runner_backend_label(kind: &RunnerKind) -> &'static str {
+    match kind {
+        RunnerKind::Bun => "bun",
+        RunnerKind::Jest => "jest",
+        RunnerKind::Custom(_) => "custom",
+        RunnerKind::Vitest => "vitest",
+    }
 }
 
 static VERIFIED_SOCKETS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
@@ -232,9 +241,7 @@ fn boot_lock_path_for_repo(worktree_root: &Path) -> PathBuf {
 }
 
 pub fn slots_root_for_repo(worktree_root: &Path) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/shared".to_string());
-    let repo_hash = repo_hash_12(worktree_root);
-    PathBuf::from(home).join(".txd/slots").join(repo_hash)
+    resolve_same_volume_slots_root(worktree_root)
 }
 
 enum TryLockResult {
@@ -395,7 +402,7 @@ fn refresh_repo_state_if_stale(state: &DaemonState) {
     *fp = current;
 }
 
-pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String> {
+pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), String> {
     let repo_root = git_paths.worktree_root.as_path();
     let sock_path = sock_path_for_repo(repo_root);
     if let Some(p) = sock_path.parent() {
@@ -413,12 +420,20 @@ pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String>
         return Ok(());
     }
 
+    let repo_cfg = RepoConfig::load(git_paths);
+    let slot_count = slots_opt.or(repo_cfg.daemon.slots).unwrap_or(2).max(1);
+    let runner_kind = detect_test_runner_kind(repo_root, &repo_cfg);
+    let runner_options = RunnerOptions {
+        runner: runner_kind.clone(),
+        timeout: Duration::from_secs(repo_cfg.daemon.test_timeout_secs),
+    };
+
     let db = StateDb::open(git_paths)?;
     index_repository(repo_root, &db)?;
 
     let invariants = InvariantEngine::load(repo_root);
     let ws_meta = discover_workspace_meta(repo_root);
-    let eslint_matcher = build_eslint_matcher(repo_root);
+    let eslint_matcher = build_eslint_matcher(repo_root, &repo_cfg.lint);
     let lockfile_sha = compute_lockfile_hash(repo_root);
     let fingerprint = capture_repo_fingerprint(git_paths);
 
@@ -428,21 +443,31 @@ pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String>
 
     let slots_root = slots_root_for_repo(repo_root);
     let ts_root = repo_root.to_path_buf();
-    let ts_handle = std::thread::spawn(move || WarmTsServer::spawn_and_warm(&ts_root));
-    let slots = SlotPool::new(repo_root, &slots_root, slot_count, &ws_meta)?;
+    let ts_handle = std::thread::spawn(move || WarmTsServer::try_spawn_and_warm(&ts_root));
+    let slots = SlotPool::new_with_options(
+        repo_root,
+        &slots_root,
+        slot_count,
+        &ws_meta,
+        &runner_options,
+    )?;
     let ts = ts_handle
         .join()
-        .map_err(|_| "tsserver warm thread panicked".to_string())??;
+        .map_err(|_| "tsserver warm thread panicked".to_string())?
+        .map(Mutex::new);
+    let has_ts = ts.is_some();
 
     let state = Arc::new(DaemonState {
         git_paths: git_paths.clone(),
+        repo_cfg: repo_cfg.clone(),
+        runner_kind: runner_kind.clone(),
         db: Mutex::new(db),
         invariants: Mutex::new(invariants),
-        ws_meta: ws_meta.clone(),
+        ws_meta,
         eslint_matcher,
         lockfile_sha: Mutex::new(lockfile_sha),
         fingerprint: Mutex::new(fingerprint),
-        ts: Mutex::new(ts),
+        ts,
         slots,
         slot_count,
         fmt_sem: CountingSemaphore::new(8),
@@ -455,16 +480,21 @@ pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String>
 
     let listener = UnixListener::bind(&sock_path).map_err(|e| format!("bind sock: {e}"))?;
     eprintln!(
-        "[txd] ready on {} ({} {} CoW slots + multi-tsconfig tsserver)",
+        "[txd] ready on {} ({} {} CoW slots + {})",
         sock_path.display(),
         slot_count,
-        if ws_meta.is_bun_runner { "bun" } else { "vitest" }
+        runner_backend_label(&runner_kind),
+        if has_ts {
+            "multi-tsconfig tsserver"
+        } else {
+            "no tsserver"
+        }
     );
 
     let idle_timeout_secs: u64 = std::env::var("TXD_IDLE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(1800);
+        .unwrap_or(repo_cfg.daemon.idle_timeout_secs);
     if idle_timeout_secs > 0 {
         let wd_state = Arc::clone(&state);
         let wd_sock = sock_path.clone();
@@ -695,13 +725,7 @@ fn spawn_detached_daemon_locked(worktree_root: &Path, sock: &Path) -> Result<(),
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut child = Command::new(&exe)
-        .args([
-            "daemon",
-            "--repo",
-            &worktree_root.to_string_lossy(),
-            "--slots",
-            "2",
-        ])
+        .args(["daemon", "--repo", &worktree_root.to_string_lossy()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -724,13 +748,7 @@ fn spawn_detached_daemon_locked(worktree_root: &Path, sock: &Path) -> Result<(),
                     // Prior exiting daemon released daemon.lock right after our spawn; retry once.
                     respawned = true;
                     child = Command::new(&exe)
-                        .args([
-                            "daemon",
-                            "--repo",
-                            &worktree_root.to_string_lossy(),
-                            "--slots",
-                            "2",
-                        ])
+                        .args(["daemon", "--repo", &worktree_root.to_string_lossy()])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
@@ -765,6 +783,19 @@ impl<'a> Drop for InFlightGuard<'a> {
     }
 }
 
+fn parse_daemon_request_json(raw: &str) -> Result<DaemonRequest, String> {
+    let mut raw_val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    // Backwards-compatible wire normalization for callers sending `op: "apply_dry_run"`.
+    if raw_val.get("op").and_then(|v| v.as_str()) == Some("apply_dry_run") {
+        if let Some(obj) = raw_val.as_object_mut() {
+            obj.insert("op".to_string(), serde_json::json!("apply"));
+            obj.insert("dry_run".to_string(), serde_json::json!(true));
+        }
+    }
+    serde_json::from_value(raw_val).map_err(|e| e.to_string())
+}
+
 fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &Path) {
     let mut line = String::new();
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -777,20 +808,10 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
 
     let _in_flight = InFlightGuard::enter(state);
 
-    let raw_val: serde_json::Value = match serde_json::from_str(line.trim()) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = write_json(&mut stream, &serde_json::json!({ "error": e.to_string() }));
-            return;
-        }
-    };
-    let wire_apply_dry_run = raw_val.get("op").and_then(|v| v.as_str()) == Some("apply")
-        && raw_val.get("dry_run").and_then(|v| v.as_bool()) == Some(true);
-
-    let req: DaemonRequest = match serde_json::from_value(raw_val) {
+    let req = match parse_daemon_request_json(line.trim()) {
         Ok(r) => r,
         Err(e) => {
-            let _ = write_json(&mut stream, &serde_json::json!({ "error": e.to_string() }));
+            let _ = write_json(&mut stream, &serde_json::json!({ "error": e }));
             return;
         }
     };
@@ -864,6 +885,7 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
             branch,
             message,
             agent_id,
+            dry_run,
         } => {
             let resp = execute_apply(
                 state,
@@ -871,23 +893,7 @@ fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &P
                 branch.as_deref(),
                 message.as_deref(),
                 agent_id.as_deref(),
-                wire_apply_dry_run,
-            );
-            let _ = write_json(&mut stream, &resp);
-        }
-        DaemonRequest::ApplyDryRun {
-            edits,
-            branch,
-            message,
-            agent_id,
-        } => {
-            let resp = execute_apply(
-                state,
-                edits,
-                branch.as_deref(),
-                message.as_deref(),
-                agent_id.as_deref(),
-                true,
+                dry_run,
             );
             let _ = write_json(&mut stream, &resp);
         }
@@ -1475,33 +1481,57 @@ fn execute_apply_inner(
     }
     let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 6. Optional pre-typecheck route codegen (`react-router typegen`) + warm multi-tsconfig `tsserver`
+    // 6. Optional pre-typecheck codegen (`react-router typegen`, Next.js `next typegen`, `txd.toml`
+    //    `[[codegen]]`) + warm multi-tsconfig `tsserver` (skipped cleanly on JS-only repos).
     let ts_t0 = Instant::now();
     let mut all_changed_pb: Vec<PathBuf> =
         formatted_pairs.iter().map(|(p, _)| p.clone()).collect();
     all_changed_pb.extend(deleted_rel_paths.clone());
 
     let mut ts_overrides = formatted_pairs.clone();
-    let generated_rel_paths: Vec<PathBuf> =
-        match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
-            Ok(gen_files) => {
-                let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
-                slot.track_generated_paths(&paths);
-                ts_overrides.extend(gen_files);
-                paths
+    let mut generated_rel_paths: Vec<PathBuf> = Vec::new();
+    match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
+        Ok(gen_files) => {
+            let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
+            slot.track_generated_paths(&paths);
+            generated_rel_paths.extend(paths);
+            ts_overrides.extend(gen_files);
+        }
+        Err(e) => {
+            return fail_apply(
+                "typegen",
+                vec![e],
+                slot_used,
+                lint_ms,
+                ts_t0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+                total_t0,
+            );
+        }
+    }
+    match run_configured_codegen(&slot.repo_dir, &all_changed_pb, &state.repo_cfg.codegen) {
+        Ok(gen_files) => {
+            let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
+            slot.track_generated_paths(&paths);
+            for p in paths {
+                if !generated_rel_paths.contains(&p) {
+                    generated_rel_paths.push(p);
+                }
             }
-            Err(e) => {
-                return fail_apply(
-                    "typegen",
-                    vec![e],
-                    slot_used,
-                    lint_ms,
-                    ts_t0.elapsed().as_secs_f64() * 1000.0,
-                    0.0,
-                    total_t0,
-                );
-            }
-        };
+            ts_overrides.extend(gen_files);
+        }
+        Err(e) => {
+            return fail_apply(
+                "typegen",
+                vec![e],
+                slot_used,
+                lint_ms,
+                ts_t0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+                total_t0,
+            );
+        }
+    }
 
     let tx_touched_set: BTreeSet<&Path> = formatted_pairs
         .iter()
@@ -1515,34 +1545,38 @@ fn execute_apply_inner(
             .any(|p| !tx_touched_set.contains(p.as_path()))
     });
 
-    let mut check_cone = impact.affected_sources.clone();
-    check_cone.extend(impact.affected_specs.clone());
-    let ts_errors = {
-        let mut ts = state.ts.lock().unwrap();
-        if let Some(ld) = &live_dirty {
-            if other_dirty_exists {
-                let _ = ts.reload_disk_files(&ld.present, &ld.deleted);
+    let typecheck_ms = if let Some(ts_mutex) = &state.ts {
+        let mut check_cone = impact.affected_sources.clone();
+        check_cone.extend(impact.affected_specs.clone());
+        let ts_errors = {
+            let mut ts = ts_mutex.lock().unwrap();
+            if let Some(ld) = &live_dirty {
+                if other_dirty_exists {
+                    let _ = ts.reload_disk_files(&ld.present, &ld.deleted);
+                }
             }
+            match ts.check_in_memory(&ts_overrides, &deleted_rel_paths, &check_cone) {
+                Ok(errs) => errs,
+                Err(e) => vec![e],
+            }
+        };
+        let elapsed = ts_t0.elapsed().as_secs_f64() * 1000.0;
+        if !ts_errors.is_empty() {
+            return fail_apply(
+                "typecheck",
+                ts_errors,
+                slot_used,
+                lint_ms,
+                elapsed,
+                0.0,
+                total_t0,
+            );
         }
-        match ts.check_in_memory(&ts_overrides, &deleted_rel_paths, &check_cone) {
-            Ok(errs) => errs,
-            Err(e) => vec![e],
-        }
+        verified_stages.push("typecheck".to_string());
+        elapsed
+    } else {
+        ts_t0.elapsed().as_secs_f64() * 1000.0
     };
-    let typecheck_ms = ts_t0.elapsed().as_secs_f64() * 1000.0;
-
-    if !ts_errors.is_empty() {
-        return fail_apply(
-            "typecheck",
-            ts_errors,
-            slot_used,
-            lint_ms,
-            typecheck_ms,
-            0.0,
-            total_t0,
-        );
-    }
-    verified_stages.push("typecheck".to_string());
 
     // 7. Run affected suites (`Bun` with per-file isolated subprocesses OR warm `Vitest`)
     let spec_t0 = Instant::now();
@@ -1665,7 +1699,8 @@ fn execute_apply_inner(
                                 && impact.run_all_suites
                                 && (pre_stages.contains(&"tests:affected".to_string())
                                     || pre_stages.contains(&"tests:all".to_string()))
-                                && pre_stages.contains(&"typecheck".to_string()))
+                                && (state.ts.is_none()
+                                    || pre_stages.contains(&"typecheck".to_string())))
                     });
                 }
             }
@@ -1706,6 +1741,9 @@ fn execute_apply_inner(
                     );
                 }
             };
+            let all_written_existed = written_only_pb
+                .iter()
+                .all(|rel| repo_root.join(rel).is_file());
             if let Err(e) = promote_mutations_atomic(
                 &slot.repo_dir,
                 repo_root,
@@ -1726,12 +1764,22 @@ fn execute_apply_inner(
                 let _ =
                     promote_mutations_atomic(&slot.repo_dir, repo_root, &generated_rel_paths, &[]);
             }
-            if let Ok(mut ts) = state.ts.lock() {
-                let _ = ts.reload_disk_files(&written_only_pb, &deleted_rel_paths);
+            if let Some(ts_mutex) = &state.ts {
+                if let Ok(mut ts) = ts_mutex.lock() {
+                    let _ = ts.reload_disk_files(&written_only_pb, &deleted_rel_paths);
+                }
             }
             {
                 let db = state.db.lock().unwrap();
-                let _ = index_repository(repo_root, &db);
+                if deleted_rel_paths.is_empty() && all_written_existed && !impact.run_all_suites {
+                    let updated_rel_strings: Vec<String> = written_only_pb
+                        .iter()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .collect();
+                    let _ = update_files_in_graph(repo_root, &db, &updated_rel_strings);
+                } else {
+                    let _ = index_repository(repo_root, &db);
+                }
             }
             (t_sha, None)
         }
@@ -1917,7 +1965,7 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
     }
     let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 5. Route typegen + warm tsserver check
+    // 5. Route/configured codegen + warm tsserver check (skipped cleanly on JS-only repos)
     let ts_t0 = Instant::now();
     let mut all_changed_pb: Vec<PathBuf> = dirty.present.clone();
     all_changed_pb.extend(dirty.deleted.clone());
@@ -1944,31 +1992,53 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
             );
         }
     }
-
-    let mut check_cone = impact.affected_sources.clone();
-    check_cone.extend(impact.affected_specs.clone());
-    let ts_errors = {
-        let mut ts = state.ts.lock().unwrap();
-        let _ = ts.reload_disk_files(&dirty.present, &dirty.deleted);
-        match ts.check_in_memory(&ts_overrides, &dirty.deleted, &check_cone) {
-            Ok(errs) => errs,
-            Err(e) => vec![e],
+    match run_configured_codegen(&slot.repo_dir, &all_changed_pb, &state.repo_cfg.codegen) {
+        Ok(gen_files) => {
+            let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
+            slot.track_generated_paths(&paths);
+            ts_overrides.extend(gen_files);
         }
-    };
-    let typecheck_ms = ts_t0.elapsed().as_secs_f64() * 1000.0;
-
-    if !ts_errors.is_empty() {
-        return fail_apply(
-            "typecheck",
-            ts_errors,
-            slot_used,
-            lint_ms,
-            typecheck_ms,
-            0.0,
-            total_t0,
-        );
+        Err(e) => {
+            return fail_apply(
+                "typegen",
+                vec![e],
+                slot_used,
+                lint_ms,
+                ts_t0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+                total_t0,
+            );
+        }
     }
-    verified_stages.push("typecheck".to_string());
+
+    let typecheck_ms = if let Some(ts_mutex) = &state.ts {
+        let mut check_cone = impact.affected_sources.clone();
+        check_cone.extend(impact.affected_specs.clone());
+        let ts_errors = {
+            let mut ts = ts_mutex.lock().unwrap();
+            let _ = ts.reload_disk_files(&dirty.present, &dirty.deleted);
+            match ts.check_in_memory(&ts_overrides, &dirty.deleted, &check_cone) {
+                Ok(errs) => errs,
+                Err(e) => vec![e],
+            }
+        };
+        let elapsed = ts_t0.elapsed().as_secs_f64() * 1000.0;
+        if !ts_errors.is_empty() {
+            return fail_apply(
+                "typecheck",
+                ts_errors,
+                slot_used,
+                lint_ms,
+                elapsed,
+                0.0,
+                total_t0,
+            );
+        }
+        verified_stages.push("typecheck".to_string());
+        elapsed
+    } else {
+        ts_t0.elapsed().as_secs_f64() * 1000.0
+    };
 
     // 6. Run affected suites
     let spec_t0 = Instant::now();
@@ -2097,11 +2167,7 @@ fn execute_status(state: &DaemonState) -> StatusResponse {
             .shared_db_path()
             .to_string_lossy()
             .into_owned(),
-        runner_backend: if state.ws_meta.is_bun_runner {
-            "bun".to_string()
-        } else {
-            "vitest".to_string()
-        },
+        runner_backend: runner_backend_label(&state.runner_kind).to_string(),
         slot_count: state.slot_count,
         indexed_specs,
         metrics,
@@ -2243,31 +2309,55 @@ fn run_slot_linters_and_formatters(
     verified_stages: &mut Vec<String>,
 ) -> Result<(), (&'static str, String)> {
     let _permit = state.fmt_sem.acquire();
-    if has_biome_config(slot_repo) {
-        let res = if check_only {
-            run_biome_on_slot(slot_repo, files, false)
-        } else {
-            run_biome_check_on_slot(slot_repo, files)
-        };
-        if let Err(err) = res {
+    run_linters_with_config(
+        slot_repo,
+        &state.repo_cfg.lint,
+        state.eslint_matcher.as_ref(),
+        files,
+        check_only,
+        verified_stages,
+    )
+}
+
+fn run_linters_with_config(
+    slot_repo: &Path,
+    lint_cfg: &LintConfig,
+    eslint_matcher: Option<&GlobSet>,
+    files: &[(String, String)],
+    check_only: bool,
+    verified_stages: &mut Vec<String>,
+) -> Result<(), (&'static str, String)> {
+    let biome_enabled = lint_cfg.biome.unwrap_or_else(|| has_biome_config(slot_repo));
+    if biome_enabled {
+        if let Err(err) = run_biome_on_slot(slot_repo, files, !check_only) {
             return Err(("biome-check", err));
         }
         verified_stages.push("biome-check".to_string());
-    } else {
-        match run_prettier_on_slot(slot_repo, files, check_only) {
+    }
+
+    let prettier_enabled = lint_cfg
+        .prettier
+        .unwrap_or_else(|| !biome_enabled && has_prettier_config(slot_repo));
+    if prettier_enabled {
+        match run_prettier_on_slot(slot_repo, files, check_only, lint_cfg.prettier == Some(true)) {
             Ok(true) => verified_stages.push("prettier".to_string()),
             Ok(false) => {}
             Err(err) => return Err(("prettier", err)),
         }
     }
 
-    match run_oxlint_on_slot(slot_repo, files) {
-        Ok(true) => verified_stages.push("oxlint".to_string()),
-        Ok(false) => {}
-        Err(err) => return Err(("oxlint", err)),
+    let oxlint_enabled = lint_cfg
+        .oxlint
+        .unwrap_or_else(|| slot_repo.join(".oxlintrc.json").is_file());
+    if oxlint_enabled {
+        match run_oxlint_on_slot(slot_repo, files, lint_cfg.oxlint == Some(true)) {
+            Ok(true) => verified_stages.push("oxlint".to_string()),
+            Ok(false) => {}
+            Err(err) => return Err(("oxlint", err)),
+        }
     }
 
-    if let Some(matcher) = &state.eslint_matcher {
+    if let Some(matcher) = eslint_matcher {
         if let Err(err) = run_scoped_eslint_on_slot(slot_repo, matcher, files) {
             return Err(("eslint", err));
         }
@@ -2277,19 +2367,11 @@ fn run_slot_linters_and_formatters(
     Ok(())
 }
 
-fn run_biome_check_on_slot(slot_repo: &Path, written: &[(String, String)]) -> Result<(), String> {
-    run_biome_on_slot(slot_repo, written, true)
-}
-
 fn run_biome_on_slot(
     slot_repo: &Path,
     written: &[(String, String)],
     write: bool,
 ) -> Result<(), String> {
-    if !has_biome_config(slot_repo) {
-        return Ok(());
-    }
-
     let targets: Vec<&str> = written
         .iter()
         .map(|(p, _)| p.as_str())
@@ -2344,14 +2426,16 @@ fn run_prettier_on_slot(
     slot_repo: &Path,
     written: &[(String, String)],
     check_only: bool,
+    force: bool,
 ) -> Result<bool, String> {
-    if has_biome_config(slot_repo) || !has_prettier_config(slot_repo) {
+    let local_prettier = slot_repo.join("node_modules/.bin/prettier");
+    let prettier_bin = if local_prettier.is_file() {
+        local_prettier
+    } else if force {
+        PathBuf::from("prettier")
+    } else {
         return Ok(false);
-    }
-    let prettier_bin = slot_repo.join("node_modules/.bin/prettier");
-    if !prettier_bin.is_file() {
-        return Ok(false);
-    }
+    };
 
     let targets: Vec<&str> = written
         .iter()
@@ -2401,14 +2485,17 @@ fn run_prettier_on_slot(
 fn run_oxlint_on_slot(
     slot_repo: &Path,
     written: &[(String, String)],
+    force: bool,
 ) -> Result<bool, String> {
-    if !slot_repo.join(".oxlintrc.json").is_file() {
+    let has_cfg = slot_repo.join(".oxlintrc.json").is_file();
+    let local_oxlint = slot_repo.join("node_modules/.bin/oxlint");
+    let oxlint_bin = if local_oxlint.is_file() {
+        local_oxlint
+    } else if force {
+        PathBuf::from("oxlint")
+    } else {
         return Ok(false);
-    }
-    let oxlint_bin = slot_repo.join("node_modules/.bin/oxlint");
-    if !oxlint_bin.is_file() {
-        return Ok(false);
-    }
+    };
 
     let targets: Vec<&str> = written
         .iter()
@@ -2429,9 +2516,11 @@ fn run_oxlint_on_slot(
     }
 
     let mut cmd = Command::new(oxlint_bin);
-    cmd.current_dir(slot_repo)
-        .args(["-c", ".oxlintrc.json"])
-        .args(&targets);
+    cmd.current_dir(slot_repo);
+    if has_cfg {
+        cmd.args(["-c", ".oxlintrc.json"]);
+    }
+    cmd.args(&targets);
     for (k, _) in std::env::vars() {
         if k.starts_with("GIT_") {
             cmd.env_remove(k);
@@ -2450,11 +2539,12 @@ fn run_oxlint_on_slot(
     Ok(true)
 }
 
-fn build_eslint_matcher(repo_root: &Path) -> Option<GlobSet> {
-    let eslint_bin = repo_root.join("node_modules/.bin/eslint");
-    if !eslint_bin.is_file() {
+fn build_eslint_matcher(repo_root: &Path, lint_cfg: &LintConfig) -> Option<GlobSet> {
+    if lint_cfg.eslint == Some(false) {
         return None;
     }
+    let forced = lint_cfg.eslint == Some(true);
+    let eslint_bin = repo_root.join("node_modules/.bin/eslint");
     let has_cfg = [
         "eslint.config.js",
         "eslint.config.mjs",
@@ -2466,13 +2556,20 @@ fn build_eslint_matcher(repo_root: &Path) -> Option<GlobSet> {
     ]
     .iter()
     .any(|f| repo_root.join(f).is_file());
-    if !has_cfg {
+
+    if !forced && (!eslint_bin.is_file() || !has_cfg) {
         return None;
     }
 
     let mut builder = GlobSetBuilder::new();
-    // Match sovereign-decks scoped pre-commit ESLint gates when apps/web + server exist
-    if repo_root.join("apps/web").is_dir() && repo_root.join("server").is_dir() {
+    if !lint_cfg.eslint_globs.is_empty() {
+        for pat in &lint_cfg.eslint_globs {
+            if let Ok(g) = Glob::new(pat) {
+                builder.add(g);
+            }
+        }
+    } else if repo_root.join("apps/web").is_dir() && repo_root.join("server").is_dir() {
+        // Match sovereign-decks scoped pre-commit ESLint gates when apps/web + server exist
         for pat in [
             "apps/web/app/components/**/*.tsx",
             "apps/web/app/routes/**/*.tsx",
@@ -2506,7 +2603,12 @@ fn run_scoped_eslint_on_slot(
         return Ok(());
     }
 
-    let eslint_bin = slot_repo.join("node_modules/.bin/eslint");
+    let local_eslint = slot_repo.join("node_modules/.bin/eslint");
+    let eslint_bin = if local_eslint.is_file() {
+        local_eslint
+    } else {
+        PathBuf::from("eslint")
+    };
     let mut cmd = Command::new(eslint_bin);
     cmd.current_dir(slot_repo)
         .args(["--no-warn-ignored", "--no-error-on-unmatched-pattern"])
@@ -2699,14 +2801,17 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let written = vec![("src/a.ts".to_string(), "const   x=1".to_string())];
         assert!(!has_biome_config(&tmp));
-        assert!(run_biome_check_on_slot(&tmp, &written).is_ok());
-        assert_eq!(run_prettier_on_slot(&tmp, &written, false).unwrap(), false);
-        assert_eq!(run_oxlint_on_slot(&tmp, &written).unwrap(), false);
+        let mut stages = Vec::new();
+        assert!(
+            run_linters_with_config(&tmp, &LintConfig::default(), None, &written, false, &mut stages)
+                .is_ok()
+        );
+        assert!(stages.is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn test_formatter_and_linter_auto_detection_rules() {
+    fn test_formatter_and_linter_auto_detection_and_config_overrides() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = std::env::temp_dir().join(format!(
@@ -2720,57 +2825,81 @@ mod tests {
         fs::create_dir_all(tmp.join("src")).unwrap();
         fs::write(tmp.join("src/a.ts"), "export const x = 1;\n").unwrap();
 
-        // Fake prettier records args to `prettier.args`; fake oxlint records args to `oxlint.args`
-        let prettier_bin = bin_dir.join("prettier");
-        fs::write(
-            &prettier_bin,
-            "#!/bin/sh\necho \"$@\" > prettier.args\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&prettier_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let oxlint_bin = bin_dir.join("oxlint");
-        fs::write(
-            &oxlint_bin,
-            "#!/bin/sh\necho \"$@\" > oxlint.args\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&oxlint_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let make_fake_bin = |name: &str, out_file: &str| {
+            let p = bin_dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\necho \"$@\" > {out_file}\nexit 0\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        make_fake_bin("biome", "biome.args");
+        make_fake_bin("prettier", "prettier.args");
+        make_fake_bin("oxlint", "oxlint.args");
+        make_fake_bin("eslint", "eslint.args");
 
         let written = vec![("src/a.ts".to_string(), "export const x = 1;\n".to_string())];
+        let default_cfg = LintConfig::default();
 
-        // Without config files, neither Prettier nor Oxlint runs
-        assert_eq!(run_prettier_on_slot(&tmp, &written, false).unwrap(), false);
-        assert_eq!(run_oxlint_on_slot(&tmp, &written).unwrap(), false);
+        // Without config files, neither Biome, Prettier, Oxlint, nor ESLint runs
+        let mut stages = Vec::new();
+        run_linters_with_config(&tmp, &default_cfg, None, &written, false, &mut stages).unwrap();
+        assert!(stages.is_empty());
 
         // Add `.prettierrc.json` -> Prettier runs `--write` and `--check`
         fs::write(tmp.join(".prettierrc.json"), "{}").unwrap();
-        assert_eq!(run_prettier_on_slot(&tmp, &written, false).unwrap(), true);
-        assert!(
-            fs::read_to_string(tmp.join("prettier.args"))
-                .unwrap()
-                .contains("--write")
-        );
-        assert_eq!(run_prettier_on_slot(&tmp, &written, true).unwrap(), true);
-        assert!(
-            fs::read_to_string(tmp.join("prettier.args"))
-                .unwrap()
-                .contains("--check")
-        );
+        stages.clear();
+        run_linters_with_config(&tmp, &default_cfg, None, &written, false, &mut stages).unwrap();
+        assert_eq!(stages, vec!["prettier"]);
+        assert!(fs::read_to_string(tmp.join("prettier.args")).unwrap().contains("--write"));
 
-        // Add `biome.jsonc` -> Prettier is suppressed when Biome config is present
+        stages.clear();
+        run_linters_with_config(&tmp, &default_cfg, None, &written, true, &mut stages).unwrap();
+        assert_eq!(stages, vec!["prettier"]);
+        assert!(fs::read_to_string(tmp.join("prettier.args")).unwrap().contains("--check"));
+
+        // Add `biome.jsonc` -> Biome runs, Prettier is suppressed automatically
         fs::write(tmp.join("biome.jsonc"), "{}").unwrap();
         assert!(has_biome_config(&tmp));
-        assert_eq!(run_prettier_on_slot(&tmp, &written, false).unwrap(), false);
+        stages.clear();
+        run_linters_with_config(&tmp, &default_cfg, None, &written, false, &mut stages).unwrap();
+        assert_eq!(stages, vec!["biome-check"]);
 
-        // Add `.oxlintrc.json` -> Oxlint runs
+        // Explicit `biome = Some(false)` skips Biome and lets Prettier auto-run!
+        let skip_biome_cfg = LintConfig {
+            biome: Some(false),
+            ..Default::default()
+        };
+        stages.clear();
+        run_linters_with_config(&tmp, &skip_biome_cfg, None, &written, false, &mut stages).unwrap();
+        assert_eq!(stages, vec!["prettier"]);
+
+        // Explicit `prettier = Some(true)` runs alongside Biome; `oxlint = Some(false)` suppresses `.oxlintrc.json`
         fs::write(tmp.join(".oxlintrc.json"), "{}").unwrap();
-        assert_eq!(run_oxlint_on_slot(&tmp, &written).unwrap(), true);
-        assert!(
-            fs::read_to_string(tmp.join("oxlint.args"))
-                .unwrap()
-                .contains("src/a.ts")
-        );
+        let both_cfg = LintConfig {
+            biome: Some(true),
+            prettier: Some(true),
+            oxlint: Some(false),
+            ..Default::default()
+        };
+        stages.clear();
+        run_linters_with_config(&tmp, &both_cfg, None, &written, false, &mut stages).unwrap();
+        assert_eq!(stages, vec!["biome-check", "prettier"]);
+
+        // Auto Oxlint runs when `.oxlintrc.json` is present
+        stages.clear();
+        run_linters_with_config(&tmp, &default_cfg, None, &written, false, &mut stages).unwrap();
+        assert_eq!(stages, vec!["biome-check", "oxlint"]);
+        assert!(fs::read_to_string(tmp.join("oxlint.args")).unwrap().contains("src/a.ts"));
+
+        // ESLint config + `eslint = Some(false)` + custom `eslint_globs`
+        fs::write(tmp.join("eslint.config.js"), "export default [];\n").unwrap();
+        assert!(build_eslint_matcher(&tmp, &LintConfig { eslint: Some(false), ..Default::default() }).is_none());
+        let custom_globs_cfg = LintConfig {
+            eslint: Some(true),
+            eslint_globs: vec!["custom/**/*.tsx".to_string()],
+            ..Default::default()
+        };
+        let matcher = build_eslint_matcher(&tmp, &custom_globs_cfg).unwrap();
+        assert!(matcher.is_match("custom/Button.tsx"));
+        assert!(!matcher.is_match("src/a.ts"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2911,27 +3040,31 @@ mod tests {
 
     #[test]
     fn test_daemon_request_wire_deserialization() {
-        let v1: DaemonRequest =
-            serde_json::from_str(r#"{"op":"verify_worktree"}"#).unwrap();
+        let v1 = parse_daemon_request_json(r#"{"op":"verify_worktree"}"#).unwrap();
         assert!(matches!(v1, DaemonRequest::VerifyWorktree));
 
-        let v2: DaemonRequest = serde_json::from_str(r#"{"op":"status"}"#).unwrap();
+        let v2 = parse_daemon_request_json(r#"{"op":"status"}"#).unwrap();
         assert!(matches!(v2, DaemonRequest::Status));
 
-        let v3: DaemonRequest = serde_json::from_str(
+        // Legacy wire compatibility: `apply_dry_run` normalizes to `Apply { dry_run: true }`
+        let v3 = parse_daemon_request_json(
             r#"{"op":"apply_dry_run","edits":[],"branch":null,"message":null,"agent_id":null}"#,
         )
         .unwrap();
-        assert!(matches!(v3, DaemonRequest::ApplyDryRun { .. }));
+        assert!(matches!(v3, DaemonRequest::Apply { dry_run: true, .. }));
 
-        // Wire compatibility: `{"op":"apply", ..., "dry_run": true}` still parses cleanly into Apply
-        let raw: serde_json::Value = serde_json::from_str(
+        // Canonical unified `Apply` with explicit `dry_run: true` and defaulted `dry_run: false`
+        let v4 = parse_daemon_request_json(
             r#"{"op":"apply","edits":[],"branch":null,"message":null,"agent_id":null,"dry_run":true}"#,
         )
         .unwrap();
-        assert_eq!(raw.get("dry_run").and_then(|b| b.as_bool()), Some(true));
-        let v4: DaemonRequest = serde_json::from_value(raw).unwrap();
-        assert!(matches!(v4, DaemonRequest::Apply { .. }));
+        assert!(matches!(v4, DaemonRequest::Apply { dry_run: true, .. }));
+
+        let v5 = parse_daemon_request_json(
+            r#"{"op":"apply","edits":[],"branch":null,"message":null,"agent_id":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(v5, DaemonRequest::Apply { dry_run: false, .. }));
     }
 
     #[test]

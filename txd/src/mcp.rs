@@ -1,4 +1,4 @@
-use crate::cli_dx::{collect_status, send_apply_dry_run, send_verify_worktree};
+use crate::cli_dx::collect_status;
 use crate::daemon::{DaemonRequest, FileEdit, send_request};
 use crate::git_tree::GitPaths;
 use serde_json::{Value, json};
@@ -213,25 +213,22 @@ fn dispatch_tool_call(worktree_root: &Path, name: &str, args: Value) -> Result<S
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let val = if dry_run {
-                send_apply_dry_run(worktree_root, edits, branch, message, agent_id)?
-            } else {
-                send_request(
-                    worktree_root,
-                    &DaemonRequest::Apply {
-                        edits,
-                        branch,
-                        message,
-                        agent_id,
-                    },
-                )?
-            };
+            let val = send_request(
+                worktree_root,
+                &DaemonRequest::Apply {
+                    edits,
+                    branch,
+                    message,
+                    agent_id,
+                    dry_run,
+                },
+            )?;
             let is_ok = val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
             let pretty = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
             if is_ok { Ok(pretty) } else { Err(pretty) }
         }
         "tx_verify" => {
-            let val = send_verify_worktree(worktree_root)?;
+            let val = send_request(worktree_root, &DaemonRequest::VerifyWorktree)?;
             let is_ok = val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
             let pretty = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
             if is_ok { Ok(pretty) } else { Err(pretty) }

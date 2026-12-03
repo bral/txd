@@ -1,15 +1,17 @@
 use crate::cow::clone_path_cow;
 use crate::daemon::{
-    ApplyResponse, DaemonRequest, FileEdit, HunkPatch, PrepareResponse, send_request,
-    slots_root_for_repo, sock_path_for_repo,
+    ApplyResponse, DaemonRequest, FileEdit, HunkPatch, PrepareResponse, StatusResponse,
+    send_request, slots_root_for_repo, sock_path_for_repo,
 };
 use crate::db::StateDb;
 use crate::git_tree::{GitPaths, install_shims};
 use crate::spec_index::index_repository;
 use serde::Serialize;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Serialize)]
@@ -39,6 +41,12 @@ pub struct BenchReport {
     pub txd_parallel_4_agents_ms: f64,
     pub txd_parallel_passed: usize,
     pub unverified_edit_blocked_by_husky: bool,
+    pub path_traversal_blocked: bool,
+    pub fuzzy_hunk_whitespace_passed: bool,
+    pub dry_run_left_repo_clean: bool,
+    pub verify_worktree_minted_receipt: bool,
+    pub cold_start_stampede_safe: bool,
+    pub timeout_kills_infinite_loop: bool,
 }
 
 pub fn run_full_benchmark(input_repo: &Path, txd_bin: &Path) -> Result<BenchReport, String> {
@@ -87,11 +95,14 @@ pub fn run_full_benchmark(input_repo: &Path, txd_bin: &Path) -> Result<BenchRepo
     reset_repo_clean(repo_root)?;
     let baseline_head = git_rev_parse_head(repo_root)?;
 
-    let mut daemon_child = boot_daemon_bg(txd_bin, repo_root, 2)?;
-    let result = execute_scenarios(repo_root, txd_bin, &git_shim, &baseline_head);
+    let mut daemon_child = Some(boot_daemon_bg(txd_bin, repo_root, 2)?);
+    let result = execute_scenarios(repo_root, txd_bin, &git_shim, &baseline_head, &mut daemon_child);
 
     let _ = send_request(repo_root, &DaemonRequest::Shutdown);
-    let _ = daemon_child.wait();
+    if let Some(mut child) = daemon_child.take() {
+        let _ = child.wait();
+    }
+    wait_for_sock_gone(&sock_path_for_repo(repo_root), Duration::from_secs(3));
 
     if let Some(sc) = scratch_cleanup {
         let _ = fs::remove_dir_all(slots_root_for_repo(repo_root));
@@ -101,6 +112,13 @@ pub fn run_full_benchmark(input_repo: &Path, txd_bin: &Path) -> Result<BenchRepo
     }
 
     result
+}
+
+fn wait_for_sock_gone(sock: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn boot_daemon_bg(
@@ -145,6 +163,7 @@ fn execute_scenarios(
     txd_bin: &Path,
     git_shim: &Path,
     baseline_head: &str,
+    daemon_child: &mut Option<Child>,
 ) -> Result<BenchReport, String> {
     // 1. Pre-flight + SSI lock
     let _ = send_request(
@@ -201,6 +220,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -221,6 +241,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -239,6 +260,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -261,6 +283,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -281,6 +304,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -301,6 +325,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -321,6 +346,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -341,6 +367,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -377,6 +404,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -448,6 +476,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: Some("casey-agent".to_string()),
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -531,6 +560,7 @@ fn execute_scenarios(
             branch: None,
             message: None,
             agent_id: None,
+            dry_run: false,
         },
     )?)
     .map_err(|e| e.to_string())?;
@@ -623,6 +653,7 @@ fn execute_scenarios(
                     branch: Some(format!("agent/parallel-{idx}")),
                     message: Some(format!("feat: parallel agent {idx}")),
                     agent_id: Some(format!("isaac-agent-{idx}")),
+                    dry_run: false,
                 },
             )?;
             serde_json::from_value::<ApplyResponse>(val).map_err(|e| e.to_string())
@@ -665,6 +696,290 @@ fn execute_scenarios(
 
     reset_to_commit(repo_root, baseline_head)?;
 
+    // 8. Adversarial Path Traversal & `.git/config` Guard
+    let outside_target = repo_root
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join("outside.ts");
+    let _ = fs::remove_file(&outside_target);
+    let git_config_before =
+        fs::read_to_string(repo_root.join(".git/config")).map_err(|e| e.to_string())?;
+
+    let trav_apply: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "../outside.ts".to_string(),
+                content: Some("export const pwn = true;\n".to_string()),
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+            dry_run: false,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    let git_cfg_apply: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: ".git/config".to_string(),
+                content: Some("[core]\n\thooksPath = /dev/null\n".to_string()),
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+            dry_run: false,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    let trav_prepare = send_request(
+        repo_root,
+        &DaemonRequest::Prepare {
+            paths: vec!["../outside.ts".to_string()],
+        },
+    )?;
+    let git_config_after =
+        fs::read_to_string(repo_root.join(".git/config")).map_err(|e| e.to_string())?;
+
+    let path_traversal_blocked = !trav_apply.ok
+        && trav_apply.stage_failed.as_deref() == Some("patch")
+        && !outside_target.exists()
+        && !git_cfg_apply.ok
+        && git_cfg_apply.stage_failed.as_deref() == Some("patch")
+        && git_config_before == git_config_after
+        && trav_prepare.get("error").is_some()
+        && trav_prepare.get("files").is_none();
+    assert!(
+        path_traversal_blocked,
+        "path traversal or .git/config write was not blocked cleanly"
+    );
+
+    // 9. Fuzzy Hunk Whitespace/CRLF Normalization + Closest-Lines Miss Hint
+    fs::write(
+        repo_root.join("src/usage/fuzzy_crlf.ts"),
+        "export function fuzzyCalc(n: number): number {   \r\n  const doubled = n * 2;  \t\r\n  return doubled;\r\n}\r\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let fuzzy_ok: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "src/usage/fuzzy_crlf.ts".to_string(),
+                patches: vec![HunkPatch {
+                    old: "export function fuzzyCalc(n: number): number {\n  const doubled = n * 2;\n  return doubled;"
+                        .to_string(),
+                    new: "export function fuzzyCalc(n: number): number {\n  const doubled = n * 3;\n  return doubled;"
+                        .to_string(),
+                }],
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+            dry_run: false,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    let fuzzy_miss: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "src/billing/discount.ts".to_string(),
+                patches: vec![HunkPatch {
+                    old: "export function computeDiscountCents(input: DiscountInput): number {\n  return 99999999;\n}"
+                        .to_string(),
+                    new: "export function computeDiscountCents(): number { return 0; }".to_string(),
+                }],
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+            dry_run: false,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    let fuzzy_hunk_whitespace_passed = fuzzy_ok.ok
+        && fuzzy_ok
+            .formatted_files
+            .iter()
+            .any(|f| f.path == "src/usage/fuzzy_crlf.ts" && f.content.contains("n * 3"))
+        && !fuzzy_miss.ok
+        && fuzzy_miss.stage_failed.as_deref() == Some("patch")
+        && fuzzy_miss.errors.iter().any(|e| e.contains("closest lines L"));
+    assert!(
+        fuzzy_hunk_whitespace_passed,
+        "fuzzy hunk whitespace/CRLF or miss hint check failed (ok={:?}, miss={:?})",
+        fuzzy_ok.errors, fuzzy_miss.errors
+    );
+    reset_to_commit(repo_root, baseline_head)?;
+    {
+        let gp = GitPaths::resolve(repo_root)?;
+        let db = StateDb::open(&gp)?;
+        let _ = index_repository(repo_root, &db);
+    }
+
+    // 10. Dry-Run Apply Leaves Live Disk Clean
+    let discount_before_dry =
+        fs::read_to_string(repo_root.join("src/billing/discount.ts")).map_err(|e| e.to_string())?;
+    let dry_new_path = repo_root.join("src/usage/dry_run_only.ts");
+    let _ = fs::remove_file(&dry_new_path);
+    let dry_resp: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![
+                FileEdit {
+                    path: "src/billing/discount.ts".to_string(),
+                    patches: vec![HunkPatch {
+                        old: "return Math.floor((input.subtotalCents * clampedPct) / 100);\n}"
+                            .to_string(),
+                        new: "return Math.floor((input.subtotalCents * clampedPct) / 100);\n}\n\nexport   function   dryRunPreviewHelper(v:number):number{return v+1;}"
+                            .to_string(),
+                    }],
+                    ..Default::default()
+                },
+                FileEdit {
+                    path: "src/usage/dry_run_only.ts".to_string(),
+                    content: Some("export const dryRunOnly = true;\n".to_string()),
+                    ..Default::default()
+                },
+            ],
+            branch: None,
+            message: None,
+            agent_id: None,
+            dry_run: true,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    let discount_after_dry =
+        fs::read_to_string(repo_root.join("src/billing/discount.ts")).map_err(|e| e.to_string())?;
+    let dry_run_left_repo_clean = dry_resp.ok
+        && dry_resp.tree_sha.is_none()
+        && dry_resp.verified_stages.contains(&"biome-check".to_string())
+        && dry_resp.verified_stages.contains(&"typecheck".to_string())
+        && dry_resp.verified_stages.contains(&"tests:affected".to_string())
+        && dry_resp.formatted_files.len() == 2
+        && discount_before_dry == discount_after_dry
+        && !dry_new_path.exists();
+    assert!(
+        dry_run_left_repo_clean,
+        "dry_run apply mutated disk or skipped checks: {:?}",
+        dry_resp.errors
+    );
+
+    // 11. Human Direct-Disk Edit -> `VerifyWorktree` Mints Receipt + Safety Hook Still Runs
+    let human_edit = format!(
+        "{discount_before_dry}\nexport function computeHumanTierBonusCents(subtotalCents: number): number {{\n  if (subtotalCents <= 0) {{\n    return 0;\n  }}\n  return Math.floor(subtotalCents * 0.02);\n}}\n"
+    );
+    fs::write(repo_root.join("src/billing/discount.ts"), &human_edit).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&marker);
+    let verify_resp: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::VerifyWorktree,
+    )?)
+    .map_err(|e| e.to_string())?;
+    run_checked(repo_root, "/usr/bin/git", &["add", "src/billing/discount.ts"])?;
+    let verify_wt_out = Command::new("/usr/bin/git")
+        .current_dir(repo_root)
+        .arg("write-tree")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let verify_staged_sha = String::from_utf8_lossy(&verify_wt_out.stdout).trim().to_string();
+    let verify_receipt_ok = Command::new(txd_bin)
+        .current_dir(repo_root)
+        .args(["check-receipt", &verify_staged_sha, "--stage", "tests:affected"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let verify_commit_ok = Command::new(git_shim)
+        .current_dir(repo_root)
+        .args(["commit", "-m", "feat: human verify worktree edit"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let verify_worktree_minted_receipt = verify_resp.ok
+        && verify_resp.tree_sha.as_deref() == Some(verify_staged_sha.as_str())
+        && verify_receipt_ok
+        && verify_commit_ok
+        && marker.exists();
+    assert!(
+        verify_worktree_minted_receipt,
+        "VerifyWorktree failed (ok={}, errors={:?}, receipt_ok={verify_receipt_ok}, commit_ok={verify_commit_ok}, safety_ran={})",
+        verify_resp.ok,
+        verify_resp.errors,
+        marker.exists()
+    );
+    reset_to_commit(repo_root, baseline_head)?;
+
+    // 12. Cold-Start Stampede Protection (6 Concurrent `Prepare` Calls -> 1 Singleton Daemon PID)
+    let _ = send_request(repo_root, &DaemonRequest::Shutdown);
+    if let Some(mut child) = daemon_child.take() {
+        let _ = child.wait();
+    }
+    wait_for_sock_gone(&sock_path_for_repo(repo_root), Duration::from_secs(3));
+
+    let stampede_barrier = Arc::new(Barrier::new(6));
+    let mut stampede_handles = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let b = Arc::clone(&stampede_barrier);
+        let rr = repo_root.to_path_buf();
+        stampede_handles.push(std::thread::spawn(move || {
+            b.wait();
+            let val = send_request(
+                &rr,
+                &DaemonRequest::Prepare {
+                    paths: vec!["src/billing/discount.ts".to_string()],
+                },
+            )?;
+            serde_json::from_value::<PrepareResponse>(val).map_err(|e| e.to_string())
+        }));
+    }
+    let mut stampede_all_ok = true;
+    for h in stampede_handles {
+        match h.join().map_err(|_| "stampede thread panicked".to_string())? {
+            Ok(p) => {
+                if !p.affected_specs.contains(&"tests/discount.spec.ts".to_string()) {
+                    stampede_all_ok = false;
+                }
+            }
+            Err(_) => stampede_all_ok = false,
+        }
+    }
+    let status_1: StatusResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Status,
+    )?)
+    .map_err(|e| e.to_string())?;
+    let status_2: StatusResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Status,
+    )?)
+    .map_err(|e| e.to_string())?;
+    let daemon_procs = count_daemon_processes_for_repo(repo_root);
+    let cold_start_stampede_safe = stampede_all_ok
+        && status_1.ok
+        && status_2.ok
+        && status_1.pid > 0
+        && status_1.pid == status_2.pid
+        && daemon_procs == 1;
+    assert!(
+        cold_start_stampede_safe,
+        "cold-start stampede check failed (all_ok={stampede_all_ok}, pid1={}, pid2={}, daemon_procs={daemon_procs})",
+        status_1.pid, status_2.pid
+    );
+
+    // 13. Test Runner Timeout Kills Infinite Loop + Slot Recovers Cleanly
+    let timeout_kills_infinite_loop = run_timeout_recovery_check()?;
+    assert!(
+        timeout_kills_infinite_loop,
+        "timeout runner did not promptly abort infinite loop and recover slot"
+    );
+
     Ok(BenchReport {
         prepare_ms: prep.elapsed_ms,
         prepare_transitive_specs: prep.affected_specs,
@@ -691,7 +1006,142 @@ fn execute_scenarios(
         txd_parallel_4_agents_ms,
         txd_parallel_passed,
         unverified_edit_blocked_by_husky,
+        path_traversal_blocked,
+        fuzzy_hunk_whitespace_passed,
+        dry_run_left_repo_clean,
+        verify_worktree_minted_receipt,
+        cold_start_stampede_safe,
+        timeout_kills_infinite_loop,
     })
+}
+
+fn count_daemon_processes_for_repo(repo_root: &Path) -> usize {
+    let target = repo_root.to_string_lossy();
+    let Ok(out) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
+        return 0;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(" daemon ") && line.contains("--repo") && line.contains(target.as_ref()))
+        .count()
+}
+
+fn run_timeout_recovery_check() -> Result<bool, String> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let scratch = PathBuf::from(home).join(format!(".txd/bench_timeout_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    fs::create_dir_all(scratch.join("src")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(scratch.join("tests")).map_err(|e| e.to_string())?;
+
+    let res = (|| -> Result<bool, String> {
+        run_checked(&scratch, "/usr/bin/git", &["init", "-q"])?;
+        run_checked(&scratch, "/usr/bin/git", &["config", "user.email", "timeout@txd.local"])?;
+        run_checked(&scratch, "/usr/bin/git", &["config", "user.name", "txd timeout"])?;
+
+        let runner_script = scratch.join("run-test.sh");
+        fs::write(
+            &runner_script,
+            "#!/bin/sh\nif grep -q \"INFINITE_LOOP\" src/app.js; then\n  sleep 5\n  exit 0\nfi\nexit 0\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::set_permissions(&runner_script, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+
+        fs::write(scratch.join("src/app.js"), "export const ok = 1;\n")
+            .map_err(|e| e.to_string())?;
+        fs::write(
+            scratch.join("tests/app.test.js"),
+            "import '../src/app.js';\n// timeout harness\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        run_checked(&scratch, "/usr/bin/git", &["add", "-A"])?;
+        let commit_out = Command::new("/usr/bin/git")
+            .current_dir(&scratch)
+            .env("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/dev/null'")
+            .args(["commit", "-q", "-m", "init timeout repo"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !commit_out.status.success() {
+            return Err("failed to commit timeout scratch repo".to_string());
+        }
+
+        let canon = scratch.canonicalize().map_err(|e| e.to_string())?;
+        let gp = GitPaths::resolve(&canon)?;
+        let cfg_path = gp.txd_info_dir().join("config.toml");
+        if let Some(p) = cfg_path.parent() {
+            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        fs::write(
+            &cfg_path,
+            "[daemon]\nslots = 1\ntest_timeout_secs = 1\n\n[test]\nrunner = \"custom\"\ncommand = \"./run-test.sh {specs}\"\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Auto-start daemon via `Prepare` so daemon boot time is excluded from timeout assertion
+        let _ = send_request(
+            &canon,
+            &DaemonRequest::Prepare {
+                paths: vec!["src/app.js".to_string()],
+            },
+        )?;
+
+        let t0 = Instant::now();
+        let hang_resp: ApplyResponse = serde_json::from_value(send_request(
+            &canon,
+            &DaemonRequest::Apply {
+                edits: vec![FileEdit {
+                    path: "src/app.js".to_string(),
+                    content: Some("// INFINITE_LOOP\nexport const ok = 1;\n".to_string()),
+                    ..Default::default()
+                }],
+                branch: None,
+                message: None,
+                agent_id: None,
+                dry_run: false,
+            },
+        )?)
+        .map_err(|e| e.to_string())?;
+        let hang_elapsed = t0.elapsed();
+
+        let timed_out_promptly = !hang_resp.ok
+            && hang_resp.stage_failed.as_deref() == Some("specs")
+            && hang_resp.errors.iter().any(|e| e.contains("timed out"))
+            && hang_elapsed < Duration::from_secs(4);
+
+        // Immediately verify the exact same recovered slot (`slots = 1`) passes a valid transaction
+        let recover_resp: ApplyResponse = serde_json::from_value(send_request(
+            &canon,
+            &DaemonRequest::Apply {
+                edits: vec![FileEdit {
+                    path: "src/app.js".to_string(),
+                    content: Some("export const ok = 2;\n".to_string()),
+                    ..Default::default()
+                }],
+                branch: None,
+                message: None,
+                agent_id: None,
+                dry_run: false,
+            },
+        )?)
+        .map_err(|e| e.to_string())?;
+        let recovered_ok = recover_resp.ok
+            && recover_resp.slot_used == 1
+            && recover_resp.verified_stages.contains(&"tests:affected".to_string())
+            && !recover_resp.verified_stages.contains(&"typecheck".to_string())
+            && fs::read_to_string(canon.join("src/app.js")).ok().as_deref()
+                == Some("export const ok = 2;\n");
+
+        Ok(timed_out_promptly && recovered_ok)
+    })();
+
+    if let Ok(canon) = scratch.canonicalize() {
+        let _ = send_request(&canon, &DaemonRequest::Shutdown);
+        wait_for_sock_gone(&sock_path_for_repo(&canon), Duration::from_secs(3));
+        let _ = fs::remove_dir_all(slots_root_for_repo(&canon));
+    }
+    let _ = fs::remove_dir_all(&scratch);
+    res
 }
 
 fn run_checked(cwd: &Path, bin: &str, args: &[&str]) -> Result<(), String> {

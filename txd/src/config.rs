@@ -5,7 +5,6 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)]
 pub struct RepoConfig {
     pub daemon: DaemonConfig,
     pub lint: LintConfig,
@@ -15,7 +14,6 @@ pub struct RepoConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)]
 pub struct DaemonConfig {
     pub slots: Option<usize>,
     pub idle_timeout_secs: u64,
@@ -34,7 +32,6 @@ impl Default for DaemonConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)]
 pub struct LintConfig {
     pub biome: Option<bool>,
     pub prettier: Option<bool>,
@@ -45,7 +42,6 @@ pub struct LintConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)]
 pub struct TestConfig {
     pub runner: String,
     pub command: Option<String>,
@@ -62,7 +58,6 @@ impl Default for TestConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)]
 pub struct CodegenRule {
     pub trigger_globs: Vec<String>,
     pub cwd: Option<String>,
@@ -73,7 +68,6 @@ pub struct CodegenRule {
 impl RepoConfig {
     /// Loads optional tracked `<worktree_root>/txd.toml`, then overlays optional stealth
     /// `<common_dir>/info/txd/config.toml`. Stealth keys override tracked keys where set.
-    #[allow(dead_code)]
     pub fn load(git_paths: &GitPaths) -> Self {
         let tracked_path = git_paths.worktree_root.join("txd.toml");
         let stealth_path = git_paths.common_dir.join("info/txd/config.toml");
