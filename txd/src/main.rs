@@ -1,4 +1,5 @@
 mod bench;
+mod config;
 mod cow;
 mod daemon;
 mod db;
