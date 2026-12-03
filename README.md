@@ -126,7 +126,7 @@ cargo build --release --manifest-path txd/Cargo.toml
 
 ### 2. Initialize on a Repo or T3 Code Worktree
 
-`txd init` writes strictly inside `<git-common-dir>/info/txd/` (ignored natively by Git). Note that `txd prepare`, `txd apply`, and `txd mcp` **auto-detect the active repo/worktree from `cwd`** when `--repo` is omitted and **auto-spawn the background daemon** on first request:
+`txd init` keeps zero tracked footprint: per-worktree import/spec graphs live in `<git-dir>/txd_graph.sqlite` (so divergent T3 worktree branches never clobber each other's graph), while content-addressed `stage_receipts` and cross-agent `symbol_locks` live in `<git-common-dir>/info/txd/index.sqlite`. Chained uncommitted `tx_apply` calls automatically sync dirty working-tree files across slots and compute combined `TreeSHA` receipts (failing closed if any unverified manual edit exists). `txd prepare`, `txd apply`, and `txd mcp` **auto-detect the active repo/worktree from `cwd`** when `--repo` is omitted and **auto-spawn the background daemon** on first request:
 
 ```zsh
 cd /path/to/your-repo-or-worktree

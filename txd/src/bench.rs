@@ -21,7 +21,9 @@ pub struct BenchReport {
     pub type_error_reject_ms: f64,
     pub delete_importer_caught: bool,
     pub hunk_patch_and_rename_passed: bool,
+    pub chained_uncommitted_apply_passed: bool,
     pub worktree_git_file_passed: bool,
+    pub divergent_worktree_graph_isolated: bool,
     pub safety_hook_still_ran_with_receipt: bool,
     pub legacy_single_pass_ms: f64,
     pub legacy_with_one_bounce_ms: f64,
@@ -77,7 +79,7 @@ pub fn run_full_benchmark(input_repo: &Path, txd_bin: &Path) -> Result<BenchRepo
 
     let repo_root = bench_repo.as_path();
     let git_paths = GitPaths::resolve(repo_root)?;
-    let db = StateDb::open(&git_paths.state_db_path())?;
+    let db = StateDb::open(&git_paths)?;
     index_repository(repo_root, &db)?;
     let shims_dir = install_shims(&git_paths, txd_bin)?;
     let git_shim = shims_dir.join("git");
@@ -307,6 +309,91 @@ fn execute_scenarios(
     assert!(hunk_patch_and_rename_passed);
     reset_to_commit(repo_root, baseline_head)?;
 
+    // 3b. Chained Uncommitted `tx_apply` Sync + Combined TreeSHA Receipt + Fail-Closed Proof
+    let chain_1: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "src/usage/chain_a.ts".to_string(),
+                content: Some("export function chainVal(): number { return 42; }\n".to_string()),
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    assert!(chain_1.ok);
+
+    // Hold one slot concurrently or run second uncommitted `tx_apply` importing `chain_a.ts`
+    let chain_2: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "tests/chain_b.spec.ts".to_string(),
+                content: Some(
+                    "import { describe, expect, it } from 'vitest';\nimport { chainVal } from '../src/usage/chain_a.js';\ndescribe('chain', () => { it('reads uncommitted chain_a', () => { expect(chainVal()).toBe(42); }); });\n"
+                        .to_string(),
+                ),
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    assert!(chain_2.ok, "chained tx_apply #2 failed: {:?}", chain_2.errors);
+
+    run_checked(repo_root, "/usr/bin/git", &["add", "-A"])?;
+    let wt_out = Command::new("/usr/bin/git")
+        .current_dir(repo_root)
+        .arg("write-tree")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let staged_chain_sha = String::from_utf8_lossy(&wt_out.stdout).trim().to_string();
+    let chain_receipt_ok = Command::new(txd_bin)
+        .current_dir(repo_root)
+        .args(["check-receipt", &staged_chain_sha, "--stage", "tests:affected"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    // Fail-closed check: introduce an UNVERIFIED direct disk edit before `tx_apply #3`
+    fs::write(
+        repo_root.join("src/usage/unverified_raw.ts"),
+        "export const rawUnverified = 1;\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let chain_3: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "src/usage/chain_c.ts".to_string(),
+                content: Some("export const chainC = 99;\n".to_string()),
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    let fail_closed_on_unverified = chain_3.ok && chain_3.verified_stages.is_empty();
+    let chained_uncommitted_apply_passed = chain_receipt_ok && fail_closed_on_unverified;
+    assert!(
+        chained_uncommitted_apply_passed,
+        "Chained uncommitted apply check failed (receipt_ok={chain_receipt_ok}, fail_closed={fail_closed_on_unverified})"
+    );
+    reset_to_commit(repo_root, baseline_head)?;
+    // Re-index clean baseline after resetting chained test files
+    {
+        let gp = GitPaths::resolve(repo_root)?;
+        let db = StateDb::open(&gp)?;
+        let _ = index_repository(repo_root, &db);
+    }
+
     // 4. Head-to-Head Stopwatch + Stage-Scoped Hook Verification (Safety Hook Still Runs!)
     let original_discount =
         fs::read_to_string(repo_root.join("src/billing/discount.ts")).map_err(|e| e.to_string())?;
@@ -423,14 +510,24 @@ fn execute_scenarios(
     let wt_resp: ApplyResponse = serde_json::from_value(send_request(
         &wt_dir,
         &DaemonRequest::Apply {
-            edits: vec![FileEdit {
-                path: "src/billing/tax.ts".to_string(),
-                patches: vec![HunkPatch {
-                    old: "CA: 13,".to_string(),
-                    new: "CA: 13,\n    AU: 10,".to_string(),
-                }],
-                ..Default::default()
-            }],
+            edits: vec![
+                FileEdit {
+                    path: "src/billing/tax.ts".to_string(),
+                    patches: vec![HunkPatch {
+                        old: "CA: 13,".to_string(),
+                        new: "CA: 13,\n    AU: 10,".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                FileEdit {
+                    path: "tests/wt_exclusive.spec.ts".to_string(),
+                    content: Some(
+                        "import { describe, expect, it } from 'vitest';\ndescribe('wt', () => { it('isolated graph', () => { expect(1).toBe(1); }); });\n"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            ],
             branch: None,
             message: None,
             agent_id: None,
@@ -438,6 +535,28 @@ fn execute_scenarios(
     )?)
     .map_err(|e| e.to_string())?;
     let worktree_git_file_passed = wt_resp.ok && wt_resp.tree_sha.is_some();
+
+    // Verify per-worktree `txd_graph.sqlite` isolation + shared `index.sqlite` receipt visibility!
+    let main_gp = GitPaths::resolve(repo_root)?;
+    let wt_gp = GitPaths::resolve(&wt_dir)?;
+    let main_specs = StateDb::open(&main_gp)?.all_indexed_specs()?;
+    let wt_specs = StateDb::open(&wt_gp)?.all_indexed_specs()?;
+    let shared_receipt_visible = if let Some(ref wt_sha) = wt_resp.tree_sha {
+        Command::new(txd_bin)
+            .current_dir(repo_root)
+            .args(["check-receipt", wt_sha, "--stage", "typecheck"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let divergent_worktree_graph_isolated = wt_gp.graph_db_path() != main_gp.graph_db_path()
+        && wt_specs.contains(&"tests/wt_exclusive.spec.ts".to_string())
+        && !main_specs.contains(&"tests/wt_exclusive.spec.ts".to_string())
+        && main_specs.contains(&"tests/checkout.spec.ts".to_string())
+        && shared_receipt_visible;
+
     let _ = send_request(&wt_dir, &DaemonRequest::Shutdown);
     let _ = wt_daemon.wait();
     let _ = fs::remove_dir_all(slots_root_for_repo(&wt_dir));
@@ -452,6 +571,10 @@ fn execute_scenarios(
     assert!(
         worktree_git_file_passed,
         "txd must succeed inside git worktree where .git is a file!"
+    );
+    assert!(
+        divergent_worktree_graph_isolated,
+        "divergent worktrees must isolate txd_graph.sqlite while sharing receipts!"
     );
 
     // 6. 4 Concurrent DB-Mutating Agents Torture Test
@@ -550,7 +673,9 @@ fn execute_scenarios(
         type_error_reject_ms,
         delete_importer_caught,
         hunk_patch_and_rename_passed,
+        chained_uncommitted_apply_passed,
         worktree_git_file_passed,
+        divergent_worktree_graph_isolated,
         safety_hook_still_ran_with_receipt,
         legacy_single_pass_ms,
         legacy_with_one_bounce_ms,

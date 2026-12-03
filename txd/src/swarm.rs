@@ -74,7 +74,7 @@ pub fn run_swarm_stress(
 
     let repo_root = scratch.canonicalize().map_err(|e| e.to_string())?;
     let git_paths = GitPaths::resolve(&repo_root)?;
-    let db = StateDb::open(&git_paths.state_db_path())?;
+    let db = StateDb::open(&git_paths)?;
     index_repository(&repo_root, &db)?;
     install_shims(&git_paths, txd_bin)?;
 

@@ -1,7 +1,8 @@
 use crate::cow::promote_mutations_atomic;
 use crate::db::{SpecAssertion, StateDb, SymbolLock};
 use crate::git_tree::{
-    GitPaths, commit_sandbox_to_branch, compute_lockfile_hash, compute_sandbox_tree_sha,
+    DirtyWorktreePaths, GitPaths, commit_sandbox_to_branch, compute_lockfile_hash,
+    compute_sandbox_tree_sha, list_worktree_dirty_paths,
 };
 use crate::invariants::{InvariantEngine, InvariantGuidance};
 use crate::spec_index::{
@@ -176,7 +177,7 @@ pub fn slots_root_for_repo(worktree_root: &Path) -> PathBuf {
 
 pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String> {
     let repo_root = git_paths.worktree_root.as_path();
-    let db = StateDb::open(&git_paths.state_db_path())?;
+    let db = StateDb::open(git_paths)?;
     index_repository(repo_root, &db)?;
 
     let invariants = InvariantEngine::load(repo_root);
@@ -606,7 +607,16 @@ fn execute_apply(
 
     let mut verified_stages: Vec<String> = Vec::new();
 
-    // 4. Acquire bounded CoW Slot and stage mutations onto `slot.repo_dir`
+    // 4. Acquire bounded CoW Slot and stage mutations (plus uncommitted `live_dirty` in worktree mode)
+    let live_dirty: Option<DirtyWorktreePaths> = if branch.is_none() {
+        match list_worktree_dirty_paths(&state.git_paths) {
+            Ok(d) => Some(d),
+            Err(e) => return fail_apply("git_status", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+        }
+    } else {
+        None
+    };
+
     let mut slot = state.slots.acquire();
     let slot_used = slot.slot_id;
 
@@ -616,8 +626,12 @@ fn execute_apply(
         .collect();
     let deleted_rel_paths: Vec<PathBuf> = deleted_strings.iter().map(PathBuf::from).collect();
 
-    let invalidated = match slot.stage_mutations(repo_root, &initial_written_paths, &deleted_rel_paths)
-    {
+    let invalidated = match slot.stage_mutations(
+        repo_root,
+        live_dirty.as_ref(),
+        &initial_written_paths,
+        &deleted_rel_paths,
+    ) {
         Ok(inv) => inv,
         Err(e) => {
             return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0);
@@ -685,7 +699,8 @@ fn execute_apply(
     let generated_rel_paths: Vec<PathBuf> =
         match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
             Ok(gen_files) => {
-                let paths = gen_files.iter().map(|(p, _)| p.clone()).collect();
+                let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
+                slot.track_generated_paths(&paths);
                 ts_overrides.extend(gen_files);
                 paths
             }
@@ -702,10 +717,27 @@ fn execute_apply(
             }
         };
 
+    let tx_touched_set: std::collections::BTreeSet<&Path> = formatted_pairs
+        .iter()
+        .map(|(p, _)| p.as_path())
+        .chain(deleted_rel_paths.iter().map(|p| p.as_path()))
+        .collect();
+    let other_dirty_exists = live_dirty.as_ref().is_some_and(|ld| {
+        ld.present
+            .iter()
+            .chain(ld.deleted.iter())
+            .any(|p| !tx_touched_set.contains(p.as_path()))
+    });
+
     let mut check_cone = impact.affected_sources.clone();
     check_cone.extend(impact.affected_specs.clone());
     let ts_errors = {
         let mut ts = state.ts.lock().unwrap();
+        if let Some(ld) = &live_dirty {
+            if other_dirty_exists {
+                let _ = ts.reload_disk_files(&ld.present, &ld.deleted);
+            }
+        }
         match ts.check_in_memory(&ts_overrides, &deleted_rel_paths, &check_cone) {
             Ok(errs) => errs,
             Err(e) => vec![e],
@@ -793,12 +825,64 @@ fn execute_apply(
                 }
             }
         } else {
+            // If `live_repo` already had other uncommitted edits before this transaction:
+            // - Chained `tx_apply` edits (`pre_tx_tree_sha` already has stage receipts) keep matching stages!
+            // - Unverified direct disk edits (`pre_tx_tree_sha` has no receipts) fail closed (empty receipt stages)!
+            if let Some(ld) = &live_dirty {
+                if other_dirty_exists {
+                    let pre_stages = compute_sandbox_tree_sha(
+                        &state.git_paths,
+                        repo_root,
+                        &slot.slot_dir,
+                        &ld.present,
+                        &ld.deleted,
+                    )
+                    .ok()
+                    .and_then(|pre_sha| {
+                        state
+                            .db
+                            .lock()
+                            .unwrap()
+                            .verified_stages(&pre_sha, &state.lockfile_sha)
+                            .ok()
+                    })
+                    .unwrap_or_default();
+
+                    verified_stages.retain(|st| {
+                        pre_stages.contains(st)
+                            || (st == "tests:all"
+                                && impact.run_all_suites
+                                && (pre_stages.contains(&"tests:affected".to_string())
+                                    || pre_stages.contains(&"tests:all".to_string()))
+                                && pre_stages.contains(&"typecheck".to_string()))
+                    });
+                }
+            }
+
+            let (combined_written, combined_deleted) = if let Some(ld) = &live_dirty {
+                let mut w_set: std::collections::BTreeSet<PathBuf> =
+                    ld.present.iter().cloned().collect();
+                let mut d_set: std::collections::BTreeSet<PathBuf> =
+                    ld.deleted.iter().cloned().collect();
+                for d in &deleted_rel_paths {
+                    w_set.remove(d);
+                    d_set.insert(d.clone());
+                }
+                for w in &written_only_pb {
+                    d_set.remove(w);
+                    w_set.insert(w.clone());
+                }
+                (w_set.into_iter().collect(), d_set.into_iter().collect())
+            } else {
+                (written_only_pb.clone(), deleted_rel_paths.clone())
+            };
+
             let t_sha = match compute_sandbox_tree_sha(
                 &state.git_paths,
                 &slot.repo_dir,
                 &slot.slot_dir,
-                &written_only_pb,
-                &deleted_rel_paths,
+                &combined_written,
+                &combined_deleted,
             ) {
                 Ok(s) => s,
                 Err(e) => {

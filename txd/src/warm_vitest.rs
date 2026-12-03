@@ -1,5 +1,5 @@
 use crate::cow::clone_path_cow;
-use crate::git_tree::head_commit_sha;
+use crate::git_tree::{DirtyWorktreePaths, GitPaths, head_commit_sha, list_worktree_dirty_paths};
 use crate::spec_index::WorkspaceTestMeta;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -210,27 +210,44 @@ impl SlotWorker {
             RunnerBackend::Vitest { sock_path, child }
         };
 
+        let initial_dirty = GitPaths::resolve(live_repo)
+            .and_then(|gp| list_worktree_dirty_paths(&gp))
+            .map(|d| {
+                let mut v = d.present;
+                v.extend(d.deleted);
+                v
+            })
+            .unwrap_or_default();
+
         Ok(Self {
             slot_id,
             slot_dir,
             repo_dir,
             db_path,
             base_head: head_commit_sha(live_repo),
-            dirty_paths: Vec::new(),
+            dirty_paths: initial_dirty,
             _lock_file: lock_file,
             backend,
         })
     }
 
-    /// Resets any prior dirty files on this slot, applies writes + deletions, resets SQLite fixture,
-    /// and returns list of invalidated relative paths ready for linting/codegen/test execution.
+    /// Resets any prior dirty files on this slot, syncs uncommitted `live_dirty` paths from `live_repo`
+    /// (so chained uncommitted `tx_apply` calls never drift across `slot_0..slot_k`), applies candidate
+    /// writes + deletions, resets SQLite fixture, and returns invalidated relative paths.
     pub fn stage_mutations(
         &mut self,
         live_repo: &Path,
+        live_dirty: Option<&DirtyWorktreePaths>,
         written: &[(PathBuf, String)],
         deleted: &[PathBuf],
     ) -> Result<Vec<String>, String> {
         let mut invalidated: Vec<String> = Vec::new();
+        fn push_inv(inv: &mut Vec<String>, p: &Path) {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if !inv.contains(&s) {
+                inv.push(s);
+            }
+        }
 
         let current_head = head_commit_sha(live_repo);
         if current_head != self.base_head {
@@ -242,11 +259,42 @@ impl SlotWorker {
                 let live_file = live_repo.join(&prev);
                 let slot_file = self.repo_dir.join(&prev);
                 if live_file.exists() || live_file.is_symlink() {
+                    if let Some(parent) = slot_file.parent() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
                     clone_path_cow(&live_file, &slot_file).map_err(|e| e.to_string())?;
                 } else {
                     let _ = fs::remove_file(&slot_file);
                 }
-                invalidated.push(prev.to_string_lossy().replace('\\', "/"));
+                push_inv(&mut invalidated, &prev);
+            }
+        }
+
+        // Sync uncommitted dirty/deleted paths from `live_repo` so every slot mirrors live working tree
+        if let Some(ld) = live_dirty {
+            for p in &ld.present {
+                let src = live_repo.join(p);
+                let dst = self.repo_dir.join(p);
+                if src.exists() || src.is_symlink() {
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    clone_path_cow(&src, &dst).map_err(|e| e.to_string())?;
+                    if !self.dirty_paths.contains(p) {
+                        self.dirty_paths.push(p.clone());
+                    }
+                    push_inv(&mut invalidated, p);
+                }
+            }
+            for d in &ld.deleted {
+                let dst = self.repo_dir.join(d);
+                if dst.exists() || dst.is_symlink() {
+                    let _ = fs::remove_file(&dst);
+                }
+                if !self.dirty_paths.contains(d) {
+                    self.dirty_paths.push(d.clone());
+                }
+                push_inv(&mut invalidated, d);
             }
         }
 
@@ -262,11 +310,10 @@ impl SlotWorker {
             if dst.exists() || dst.is_symlink() {
                 fs::remove_file(&dst).map_err(|e| e.to_string())?;
             }
-            self.dirty_paths.push(del.clone());
-            let rel_s = del.to_string_lossy().replace('\\', "/");
-            if !invalidated.contains(&rel_s) {
-                invalidated.push(rel_s);
+            if !self.dirty_paths.contains(del) {
+                self.dirty_paths.push(del.clone());
             }
+            push_inv(&mut invalidated, del);
         }
 
         for (rel, content) in written {
@@ -278,13 +325,18 @@ impl SlotWorker {
             if !self.dirty_paths.contains(rel) {
                 self.dirty_paths.push(rel.clone());
             }
-            let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if !invalidated.contains(&rel_s) {
-                invalidated.push(rel_s);
-            }
+            push_inv(&mut invalidated, rel);
         }
 
         Ok(invalidated)
+    }
+
+    pub fn track_generated_paths(&mut self, generated: &[PathBuf]) {
+        for p in generated {
+            if !self.dirty_paths.contains(p) {
+                self.dirty_paths.push(p.clone());
+            }
+        }
     }
 
     pub fn run_specs(

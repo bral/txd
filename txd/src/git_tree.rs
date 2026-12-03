@@ -55,13 +55,75 @@ impl GitPaths {
         self.common_dir.join("info/txd")
     }
 
-    pub fn state_db_path(&self) -> PathBuf {
+    /// Shared across all worktrees of the repository: stores `stage_receipts` and `symbol_locks`.
+    pub fn shared_db_path(&self) -> PathBuf {
         self.txd_info_dir().join("index.sqlite")
+    }
+
+    /// Isolated per worktree (`<git_dir>/txd_graph.sqlite`): stores `import_edges`,
+    /// `exported_symbols`, and `spec_assertions` so divergent worktree branches never clobber each other.
+    pub fn graph_db_path(&self) -> PathBuf {
+        self.git_dir.join("txd_graph.sqlite")
     }
 
     pub fn shims_dir(&self) -> PathBuf {
         self.txd_info_dir().join("shims")
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DirtyWorktreePaths {
+    pub present: Vec<PathBuf>,
+    pub deleted: Vec<PathBuf>,
+}
+
+/// Lists all staged, unstaged, untracked (non-ignored), renamed, and deleted paths in `worktree_root`
+/// via `git status --porcelain=v1 -z -uall` so chained uncommitted `tx_apply` calls stay in sync
+/// across CoW slots and `TreeSHA` receipts.
+pub fn list_worktree_dirty_paths(git_paths: &GitPaths) -> Result<DirtyWorktreePaths, String> {
+    let out = Command::new("/usr/bin/git")
+        .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .env("GIT_WORK_TREE", &git_paths.worktree_root)
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .map_err(|e| format!("git status failed: {e}"))?;
+
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+
+    let mut candidates = std::collections::BTreeSet::new();
+    let mut iter = out.stdout.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let path_str = String::from_utf8_lossy(&entry[3..]).into_owned();
+        if !path_str.is_empty() {
+            candidates.insert(path_str);
+        }
+        if x == b'R' || x == b'C' {
+            if let Some(orig) = iter.next() {
+                if !orig.is_empty() {
+                    candidates.insert(String::from_utf8_lossy(orig).into_owned());
+                }
+            }
+        }
+    }
+
+    let mut dirty = DirtyWorktreePaths::default();
+    for rel_s in candidates {
+        let rel = PathBuf::from(&rel_s);
+        let full = git_paths.worktree_root.join(&rel);
+        if full.is_file() || full.is_symlink() {
+            dirty.present.push(rel);
+        } else if !full.exists() {
+            dirty.deleted.push(rel);
+        }
+    }
+    Ok(dirty)
 }
 
 fn resolve_maybe_rel(base: &Path, raw: &str) -> Result<PathBuf, String> {

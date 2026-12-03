@@ -65,7 +65,7 @@ fn try_main() -> Result<(), String> {
     match subcmd {
         "init" => {
             let t0 = Instant::now();
-            let db = StateDb::open(&git_paths.state_db_path())?;
+            let db = StateDb::open(&git_paths)?;
             let (edges, specs) = index_repository(&git_paths.worktree_root, &db)?;
             let exe = env::current_exe().map_err(|e| e.to_string())?;
             let shims_dir = install_shims(&git_paths, &exe)?;
@@ -74,7 +74,8 @@ fn try_main() -> Result<(), String> {
                 t0.elapsed().as_secs_f64() * 1000.0
             );
             println!("  Worktree : {}", git_paths.worktree_root.display());
-            println!("  State DB : {}", git_paths.state_db_path().display());
+            println!("  Graph DB : {}", git_paths.graph_db_path().display());
+            println!("  Shared DB: {}", git_paths.shared_db_path().display());
             println!("  PATH shim: export PATH=\"{}:$PATH\"", shims_dir.display());
             println!("  MCP cmd  : {} mcp", exe.display());
         }
@@ -120,11 +121,11 @@ fn try_main() -> Result<(), String> {
             let pos = positional_args(&args[2..]);
             let sha = pos.first().ok_or("missing <tree_sha>")?;
             let stage = parse_str_flag(&args[2..], "--stage");
-            let db_p = git_paths.state_db_path();
+            let db_p = git_paths.shared_db_path();
             if !db_p.exists() {
                 std::process::exit(1);
             }
-            let db = StateDb::open(&db_p)?;
+            let db = StateDb::open_shared_only(&db_p)?;
             let lock_sha = compute_lockfile_hash(&git_paths.worktree_root);
             if !db.has_stage_receipt(sha, &lock_sha, stage.as_deref())? {
                 std::process::exit(1);
@@ -133,11 +134,11 @@ fn try_main() -> Result<(), String> {
         "verified-stages" => {
             let pos = positional_args(&args[2..]);
             let sha = pos.first().ok_or("missing <tree_sha>")?;
-            let db_p = git_paths.state_db_path();
+            let db_p = git_paths.shared_db_path();
             if !db_p.exists() {
                 return Ok(());
             }
-            let db = StateDb::open(&db_p)?;
+            let db = StateDb::open_shared_only(&db_p)?;
             let lock_sha = compute_lockfile_hash(&git_paths.worktree_root);
             let stages = db.verified_stages(sha, &lock_sha)?;
             if !stages.is_empty() {
