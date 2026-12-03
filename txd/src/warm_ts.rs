@@ -19,6 +19,7 @@ struct TsconfigScope {
 pub struct WarmTsServer {
     repo_root: PathBuf,
     scopes: Vec<TsconfigScope>,
+    workspace_only_typecheck: bool,
     child: Child,
     stdin: ChildStdin,
     reader: BufReader<ChildStdout>,
@@ -43,6 +44,8 @@ impl WarmTsServer {
         let tsserver = find_tsserver_js(repo_root)
             .ok_or_else(|| format!("tsserver.js not found under {}", repo_root.display()))?;
 
+        bootstrap_missing_gitignored_typegen(repo_root);
+
         let mut child = Command::new("node")
             .arg(&tsserver)
             .arg("--disableAutomaticTypingAcquisition")
@@ -55,10 +58,12 @@ impl WarmTsServer {
 
         let stdin = child.stdin.take().ok_or("missing tsserver stdin")?;
         let stdout = child.stdout.take().ok_or("missing tsserver stdout")?;
-        let scopes = load_tsconfig_scopes(repo_root);
+        let workspace_only_typecheck = is_workspace_filtered_typecheck(repo_root);
+        let scopes = load_tsconfig_scopes_filtered(repo_root, workspace_only_typecheck);
         let mut srv = Self {
             repo_root: repo_root.to_path_buf(),
             scopes,
+            workspace_only_typecheck,
             child,
             stdin,
             reader: BufReader::new(stdout),
@@ -99,11 +104,13 @@ impl WarmTsServer {
     pub fn check_in_memory(
         &mut self,
         written_overrides: &[(PathBuf, String)],
+        generated_overrides: &[(PathBuf, String)],
         deleted_rel_paths: &[PathBuf],
         extra_check_rel_paths: &[String],
     ) -> Result<Vec<String>, String> {
         match self.check_in_memory_once(
             written_overrides,
+            generated_overrides,
             deleted_rel_paths,
             extra_check_rel_paths,
         ) {
@@ -113,6 +120,7 @@ impl WarmTsServer {
                 *self = Self::spawn_and_warm(&self.repo_root)?;
                 self.check_in_memory_once(
                     written_overrides,
+                    generated_overrides,
                     deleted_rel_paths,
                     extra_check_rel_paths,
                 )
@@ -124,6 +132,7 @@ impl WarmTsServer {
     fn check_in_memory_once(
         &mut self,
         written_overrides: &[(PathBuf, String)],
+        generated_overrides: &[(PathBuf, String)],
         deleted_rel_paths: &[PathBuf],
         extra_check_rel_paths: &[String],
     ) -> Result<Vec<String>, String> {
@@ -133,13 +142,33 @@ impl WarmTsServer {
 
         for (rel, content) in written_overrides {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if !self.is_included_in_nearest_tsconfig(&rel_s) {
+            if is_generated_type_path(&rel_s) || !self.is_included_in_nearest_tsconfig(&rel_s) {
                 continue;
             }
             overridden_set.insert(rel_s);
             let abs_path = self.repo_root.join(rel);
             let abs = abs_path.to_string_lossy().to_string();
             closed_before.push(abs.clone());
+            open_files.push(json!({
+                "file": abs,
+                "fileContent": content,
+                "scriptKindName": script_kind_for_path(&abs_path)
+            }));
+        }
+
+        // Open generated codegen outputs (e.g. .react-router/types, .next/types) for module
+        // resolution without running syntactic/semantic diagnostics directly on generated boilerplate.
+        let mut opened_generated = Vec::new();
+        for (rel, content) in generated_overrides {
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if overridden_set.contains(&rel_s) || !self.is_included_in_nearest_tsconfig(&rel_s) {
+                continue;
+            }
+            overridden_set.insert(rel_s);
+            let abs_path = self.repo_root.join(rel);
+            let abs = abs_path.to_string_lossy().to_string();
+            closed_before.push(abs.clone());
+            opened_generated.push(abs.clone());
             open_files.push(json!({
                 "file": abs,
                 "fileContent": content,
@@ -168,7 +197,10 @@ impl WarmTsServer {
 
         let mut opened_dependents = Vec::new();
         for dep_rel in extra_check_rel_paths {
-            if overridden_set.contains(dep_rel) || !self.is_included_in_nearest_tsconfig(dep_rel) {
+            if overridden_set.contains(dep_rel)
+                || is_generated_type_path(dep_rel)
+                || !self.is_included_in_nearest_tsconfig(dep_rel)
+            {
                 continue;
             }
             let abs_path = self.repo_root.join(dep_rel);
@@ -194,6 +226,7 @@ impl WarmTsServer {
             .filter_map(|(r, _)| {
                 let rel_s = r.to_string_lossy().replace('\\', "/");
                 if (rel_s.ends_with(".ts") || rel_s.ends_with(".tsx"))
+                    && !is_generated_type_path(&rel_s)
                     && self.is_included_in_nearest_tsconfig(&rel_s)
                 {
                     Some((
@@ -223,6 +256,7 @@ impl WarmTsServer {
         }
 
         let mut all_closed: Vec<String> = check_targets.into_iter().map(|(_, abs)| abs).collect();
+        all_closed.extend(opened_generated);
         all_closed.extend(shadowed_deletes);
         if !all_closed.is_empty() {
             let _ = self.request("updateOpen", json!({ "closedFiles": all_closed }));
@@ -292,6 +326,29 @@ impl WarmTsServer {
     }
 }
 
+fn is_generated_type_path(rel: &str) -> bool {
+    rel.contains("/.react-router/types/")
+        || rel.starts_with(".react-router/types/")
+        || rel.contains("/.next/types/")
+        || rel.starts_with(".next/types/")
+}
+
+fn bootstrap_missing_gitignored_typegen(repo_root: &Path) {
+    let web_cfg = repo_root.join("apps/web/tsconfig.json");
+    let rr_types = repo_root.join("apps/web/.react-router/types");
+    if web_cfg.is_file() && !rr_types.is_dir() {
+        let ignored = Command::new("/usr/bin/git")
+            .current_dir(repo_root)
+            .args(["check-ignore", "-q", "apps/web/.react-router"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ignored {
+            let _ = maybe_run_route_typegen(repo_root, &[PathBuf::from("apps/web/app/routes.ts")]);
+        }
+    }
+}
+
 fn is_tsserver_transport_error(err: &str) -> bool {
     err.contains("tsserver exited unexpectedly")
         || err.contains("tsserver write error")
@@ -323,8 +380,28 @@ impl WarmTsServer {
                 return true;
             }
         }
-        true
+        !self.workspace_only_typecheck
     }
+}
+
+fn is_workspace_filtered_typecheck(repo_root: &Path) -> bool {
+    if discover_workspace_packages(repo_root).is_empty() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(repo_root.join("package.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(script) = val["scripts"]["typecheck"].as_str() else {
+        return false;
+    };
+    let delegates_to_workspaces = script.contains("--filter")
+        || script.contains(" -r ")
+        || script.contains("workspaces")
+        || script.contains("turbo ");
+    delegates_to_workspaces && !script.contains("tsc")
 }
 
 fn tsconfig_dirs_for_repo(repo_root: &Path) -> Vec<PathBuf> {
@@ -340,7 +417,15 @@ fn tsconfig_dirs_for_repo(repo_root: &Path) -> Vec<PathBuf> {
     cfg_dirs
 }
 
+#[cfg(test)]
 fn load_tsconfig_scopes(repo_root: &Path) -> Vec<TsconfigScope> {
+    load_tsconfig_scopes_filtered(repo_root, is_workspace_filtered_typecheck(repo_root))
+}
+
+fn load_tsconfig_scopes_filtered(
+    repo_root: &Path,
+    workspace_only_typecheck: bool,
+) -> Vec<TsconfigScope> {
     let mut scopes = Vec::new();
     for dir in tsconfig_dirs_for_repo(repo_root) {
         let cfg = dir.join("tsconfig.json");
@@ -352,6 +437,9 @@ fn load_tsconfig_scopes(repo_root: &Path) -> Vec<TsconfigScope> {
                 if s.is_empty() { s } else { format!("{s}/") }
             })
             .unwrap_or_default();
+        if workspace_only_typecheck && rel_dir_prefix.is_empty() {
+            continue;
+        }
 
         let mut visited = BTreeSet::new();
         let (inc_val, exc_val) = resolve_tsconfig_include_exclude(&cfg, 0, &mut visited);
@@ -994,11 +1082,56 @@ rl.on("line", (line) => {
                 &[(PathBuf::from("src/a.ts"), "export const a = 2;\n".to_string())],
                 &[],
                 &[],
+                &[],
             )
             .unwrap();
         assert!(diags.is_empty());
         assert_ne!(srv.child.id(), old_pid);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_filtered_typecheck_excludes_root_scripts_from_tsserver() {
+        let dir = make_temp_dir("ws_filter_tc");
+        fs::create_dir_all(dir.join("packages/pkg-a/src")).unwrap();
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"workspaces":["packages/*"],"scripts":{"typecheck":"bun run --filter=* typecheck"}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("tsconfig.json"), r#"{"compilerOptions":{"strict":true}}"#).unwrap();
+        fs::write(
+            dir.join("packages/pkg-a/tsconfig.json"),
+            r#"{"include":["src/**/*.ts"]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("packages/pkg-a/src/index.ts"), "export const x = 1;\n").unwrap();
+        fs::write(dir.join("scripts/tool.test.ts"), "export const y = 2;\n").unwrap();
+
+        let tsserver = dir.join("node_modules/typescript/lib/tsserver.js");
+        fs::create_dir_all(tsserver.parent().unwrap()).unwrap();
+        fs::write(
+            &tsserver,
+            r#"
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ type: "response", request_seq: req.seq, success: true, body: [] }) + "\n");
+});
+"#,
+        )
+        .unwrap();
+
+        let srv = WarmTsServer::spawn_and_warm(&dir).unwrap();
+        assert!(srv.workspace_only_typecheck);
+        assert!(srv.is_included_in_nearest_tsconfig("packages/pkg-a/src/index.ts"));
+        assert!(!srv.is_included_in_nearest_tsconfig("scripts/tool.test.ts"));
+
+        drop(srv);
         let _ = fs::remove_dir_all(&dir);
     }
 }

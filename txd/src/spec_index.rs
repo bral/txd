@@ -618,7 +618,7 @@ pub fn compute_impact_plan(
     let mut non_code_packages = BTreeSet::new();
 
     for file in touched_paths {
-        if file.ends_with(".md") {
+        if file.ends_with(".md") || file == ".mcp.json" || file == ".cursor/mcp.json" {
             continue;
         }
         let is_shared_cfg = file == "scripts/run-tests.ts"

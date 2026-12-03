@@ -1488,14 +1488,15 @@ fn execute_apply_inner(
         formatted_pairs.iter().map(|(p, _)| p.clone()).collect();
     all_changed_pb.extend(deleted_rel_paths.clone());
 
-    let mut ts_overrides = formatted_pairs.clone();
+    let ts_overrides = formatted_pairs.clone();
+    let mut generated_overrides: Vec<(PathBuf, String)> = Vec::new();
     let mut generated_rel_paths: Vec<PathBuf> = Vec::new();
     match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
         Ok(gen_files) => {
             let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
             slot.track_generated_paths(&paths);
             generated_rel_paths.extend(paths);
-            ts_overrides.extend(gen_files);
+            generated_overrides.extend(gen_files);
         }
         Err(e) => {
             return fail_apply(
@@ -1518,7 +1519,7 @@ fn execute_apply_inner(
                     generated_rel_paths.push(p);
                 }
             }
-            ts_overrides.extend(gen_files);
+            generated_overrides.extend(gen_files);
         }
         Err(e) => {
             return fail_apply(
@@ -1555,7 +1556,12 @@ fn execute_apply_inner(
                     let _ = ts.reload_disk_files(&ld.present, &ld.deleted);
                 }
             }
-            match ts.check_in_memory(&ts_overrides, &deleted_rel_paths, &check_cone) {
+            match ts.check_in_memory(
+                &ts_overrides,
+                &generated_overrides,
+                &deleted_rel_paths,
+                &check_cone,
+            ) {
                 Ok(errs) => errs,
                 Err(e) => vec![e],
             }
@@ -1970,15 +1976,16 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
     let mut all_changed_pb: Vec<PathBuf> = dirty.present.clone();
     all_changed_pb.extend(dirty.deleted.clone());
 
-    let mut ts_overrides: Vec<(PathBuf, String)> = present_text_files
+    let ts_overrides: Vec<(PathBuf, String)> = present_text_files
         .iter()
         .map(|(p, c)| (PathBuf::from(p), c.clone()))
         .collect();
+    let mut generated_overrides: Vec<(PathBuf, String)> = Vec::new();
     match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
         Ok(gen_files) => {
             let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
             slot.track_generated_paths(&paths);
-            ts_overrides.extend(gen_files);
+            generated_overrides.extend(gen_files);
         }
         Err(e) => {
             return fail_apply(
@@ -1996,7 +2003,7 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
         Ok(gen_files) => {
             let paths: Vec<PathBuf> = gen_files.iter().map(|(p, _)| p.clone()).collect();
             slot.track_generated_paths(&paths);
-            ts_overrides.extend(gen_files);
+            generated_overrides.extend(gen_files);
         }
         Err(e) => {
             return fail_apply(
@@ -2017,7 +2024,12 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
         let ts_errors = {
             let mut ts = ts_mutex.lock().unwrap();
             let _ = ts.reload_disk_files(&dirty.present, &dirty.deleted);
-            match ts.check_in_memory(&ts_overrides, &dirty.deleted, &check_cone) {
+            match ts.check_in_memory(
+                &ts_overrides,
+                &generated_overrides,
+                &dirty.deleted,
+                &check_cone,
+            ) {
                 Ok(errs) => errs,
                 Err(e) => vec![e],
             }
