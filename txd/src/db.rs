@@ -54,11 +54,13 @@ impl StateDb {
                  PRIMARY KEY (spec_path, test_title)
              );
 
-             CREATE TABLE IF NOT EXISTS receipts (
-                 tree_sha       TEXT PRIMARY KEY,
+             CREATE TABLE IF NOT EXISTS stage_receipts (
+                 tree_sha       TEXT NOT NULL,
                  lockfile_sha   TEXT NOT NULL,
+                 stage          TEXT NOT NULL,
                  specs_executed INTEGER NOT NULL,
-                 verified_at_ms INTEGER NOT NULL
+                 verified_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (tree_sha, lockfile_sha, stage)
              );
 
              CREATE TABLE IF NOT EXISTS symbol_locks (
@@ -119,8 +121,18 @@ impl StateDb {
         Ok(())
     }
 
-    /// Computes transitive reverse-import cone (BFS) for `rel_paths`, returning:
-    /// (all_affected_source_files, all_affected_spec_files)
+    pub fn all_indexed_specs(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT spec_path FROM spec_assertions ORDER BY spec_path")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Computes transitive reverse-import cone (BFS) for `seed_paths` (including deleted targets!).
     pub fn transitive_dependents(
         &self,
         seed_paths: &[String],
@@ -153,7 +165,7 @@ impl StateDb {
         let mut sources = Vec::new();
         let mut specs = Vec::new();
         for path in visited {
-            if path.ends_with(".spec.ts") || path.ends_with(".test.ts") {
+            if is_test_file_path(&path) {
                 specs.push(path);
             } else {
                 sources.push(path);
@@ -204,33 +216,93 @@ impl StateDb {
         Ok(out)
     }
 
-    pub fn record_receipt(
+    /// Records verified stage names (e.g. `biome-check`, `eslint`, `typecheck`, `tests:affected`, `tests:all`)
+    /// bound to `(tree_sha, lockfile_sha)`.
+    pub fn record_stage_receipts(
         &self,
         tree_sha: &str,
         lockfile_sha: &str,
+        stages: &[String],
         specs_executed: usize,
     ) -> Result<(), String> {
-        let now = now_ms();
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO receipts (tree_sha, lockfile_sha, specs_executed, verified_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![tree_sha, lockfile_sha, specs_executed as i64, now as i64],
-            )
-            .map_err(|e| e.to_string())?;
+        let now = now_ms() as i64;
+        for stage in stages {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO stage_receipts
+                     (tree_sha, lockfile_sha, stage, specs_executed, verified_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![tree_sha, lockfile_sha, stage, specs_executed as i64, now],
+                )
+                .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
-    pub fn has_receipt(&self, tree_sha: &str) -> Result<bool, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT 1 FROM receipts WHERE tree_sha = ?1 LIMIT 1")
-            .map_err(|e| e.to_string())?;
-        let exists = stmt.exists(params![tree_sha]).map_err(|e| e.to_string())?;
-        Ok(exists)
+    pub fn has_stage_receipt(
+        &self,
+        tree_sha: &str,
+        lockfile_sha: &str,
+        stage: Option<&str>,
+    ) -> Result<bool, String> {
+        match stage {
+            Some(st) => {
+                // `tests:all` also satisfies `tests:affected`
+                if st == "tests:affected" {
+                    let mut stmt = self
+                        .conn
+                        .prepare(
+                            "SELECT 1 FROM stage_receipts
+                             WHERE tree_sha = ?1 AND lockfile_sha = ?2
+                               AND stage IN ('tests:affected', 'tests:all')
+                             LIMIT 1",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    stmt.exists(params![tree_sha, lockfile_sha])
+                        .map_err(|e| e.to_string())
+                } else {
+                    let mut stmt = self
+                        .conn
+                        .prepare(
+                            "SELECT 1 FROM stage_receipts
+                             WHERE tree_sha = ?1 AND lockfile_sha = ?2 AND stage = ?3
+                             LIMIT 1",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    stmt.exists(params![tree_sha, lockfile_sha, st])
+                        .map_err(|e| e.to_string())
+                }
+            }
+            None => {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT 1 FROM stage_receipts
+                         WHERE tree_sha = ?1 AND lockfile_sha = ?2
+                         LIMIT 1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                stmt.exists(params![tree_sha, lockfile_sha])
+                    .map_err(|e| e.to_string())
+            }
+        }
     }
 
-    /// Live Serializable Snapshot Isolation (SSI) intent lock for parallel agents.
+    pub fn verified_stages(&self, tree_sha: &str, lockfile_sha: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT stage FROM stage_receipts
+                 WHERE tree_sha = ?1 AND lockfile_sha = ?2
+                 ORDER BY stage",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![tree_sha, lockfile_sha], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
     pub fn acquire_symbol_lock(
         &self,
         target_path: &str,
@@ -299,6 +371,14 @@ impl StateDb {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+pub fn is_test_file_path(path: &str) -> bool {
+    path.ends_with(".spec.ts")
+        || path.ends_with(".spec.tsx")
+        || path.ends_with(".test.ts")
+        || path.ends_with(".test.tsx")
+        || path.ends_with(".isolated.ts")
 }
 
 fn now_ms() -> u64 {

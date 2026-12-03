@@ -3,7 +3,7 @@ use crate::daemon::{
     ApplyResponse, DaemonRequest, FileEdit, send_request, slots_root_for_repo, sock_path_for_repo,
 };
 use crate::db::StateDb;
-use crate::git_tree::install_shims;
+use crate::git_tree::{GitPaths, install_shims};
 use crate::spec_index::index_repository;
 use serde::Serialize;
 use std::fs;
@@ -73,9 +73,10 @@ pub fn run_swarm_stress(
         .output();
 
     let repo_root = scratch.canonicalize().map_err(|e| e.to_string())?;
-    let db = StateDb::open(&repo_root.join(".git/info/txd/index.sqlite"))?;
+    let git_paths = GitPaths::resolve(&repo_root)?;
+    let db = StateDb::open(&git_paths.state_db_path())?;
     index_repository(&repo_root, &db)?;
-    install_shims(&repo_root, txd_bin)?;
+    install_shims(&git_paths, txd_bin)?;
 
     // 1. Measure 1 single legacy pass (`biome` + `tsc` + `vitest` + `.husky` commit) for serial baseline
     let single_legacy_pass_ms = measure_single_legacy_pass(&repo_root)?;
@@ -177,7 +178,8 @@ pub fn run_swarm_stress(
                     &DaemonRequest::Apply {
                         edits: vec![FileEdit {
                             path: rel_path,
-                            content: mutated,
+                            content: Some(mutated),
+                            ..Default::default()
                         }],
                         branch: Some(branch_name),
                         message: Some(format!("feat(swarm): agent {agent_idx}/{n_agents}")),

@@ -13,7 +13,7 @@ unsafe extern "C" {
 /// Clones a file or entire directory tree in ~14ms via Darwin APFS kernel B-tree CoW.
 /// `dst` MUST reside outside `src` on the same APFS volume (e.g. ~/.txd/slots/...).
 pub fn clone_path_cow(src: &Path, dst: &Path) -> io::Result<()> {
-    if dst.exists() {
+    if dst.exists() || dst.is_symlink() {
         if dst.is_dir() && !dst.is_symlink() {
             fs::remove_dir_all(dst)?;
         } else {
@@ -37,15 +37,16 @@ pub fn clone_path_cow(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically promotes verified files from a slot sandbox into the live repo via rename(),
-/// preventing file-watcher torn reads across multi-file agent edits.
-pub fn promote_files_atomic(
+/// Atomically promotes verified writes, renames, and deletions from a slot sandbox into the live
+/// worktree, preventing file-watcher torn reads across multi-file agent edits.
+pub fn promote_mutations_atomic(
     sandbox_repo: &Path,
     live_repo: &Path,
-    rel_paths: &[PathBuf],
+    written_rel_paths: &[PathBuf],
+    deleted_rel_paths: &[PathBuf],
 ) -> io::Result<()> {
     let pid = std::process::id();
-    for rel in rel_paths {
+    for rel in written_rel_paths {
         let src_file = sandbox_repo.join(rel);
         let dst_file = live_repo.join(rel);
         if let Some(parent) = dst_file.parent() {
@@ -61,6 +62,16 @@ pub fn promote_files_atomic(
             fs::copy(&src_file, &tmp_dst)?;
         }
         fs::rename(&tmp_dst, &dst_file)?;
+    }
+
+    for rel in deleted_rel_paths {
+        if written_rel_paths.contains(rel) {
+            continue;
+        }
+        let dst_file = live_repo.join(rel);
+        if dst_file.exists() || dst_file.is_symlink() {
+            fs::remove_file(&dst_file)?;
+        }
     }
     Ok(())
 }

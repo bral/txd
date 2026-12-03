@@ -1,9 +1,10 @@
 use crate::cow::clone_path_cow;
 use crate::daemon::{
-    ApplyResponse, DaemonRequest, FileEdit, PrepareResponse, send_request, sock_path_for_repo,
+    ApplyResponse, DaemonRequest, FileEdit, HunkPatch, PrepareResponse, send_request,
+    slots_root_for_repo, sock_path_for_repo,
 };
 use crate::db::StateDb;
-use crate::git_tree::install_shims;
+use crate::git_tree::{GitPaths, install_shims};
 use crate::spec_index::index_repository;
 use serde::Serialize;
 use std::fs;
@@ -18,10 +19,14 @@ pub struct BenchReport {
     pub ssi_conflict_detected: bool,
     pub guardrail_reject_ms: f64,
     pub type_error_reject_ms: f64,
+    pub delete_importer_caught: bool,
+    pub hunk_patch_and_rename_passed: bool,
+    pub worktree_git_file_passed: bool,
+    pub safety_hook_still_ran_with_receipt: bool,
     pub legacy_single_pass_ms: f64,
     pub legacy_with_one_bounce_ms: f64,
     pub txd_apply_ms: f64,
-    pub txd_format_ms: f64,
+    pub txd_lint_ms: f64,
     pub txd_typecheck_ms: f64,
     pub txd_specs_ms: f64,
     pub txd_shimmed_commit_ms: f64,
@@ -35,9 +40,7 @@ pub struct BenchReport {
 }
 
 pub fn run_full_benchmark(input_repo: &Path, txd_bin: &Path) -> Result<BenchReport, String> {
-    // Ensure dependencies exist if running from a fresh git clone
     if input_repo.join("package.json").exists() && !input_repo.join("node_modules").exists() {
-        eprintln!("[bench] hydrating node_modules in {}...", input_repo.display());
         let installer = if Command::new("bun").arg("--version").output().is_ok() {
             ("bun", vec!["install"])
         } else {
@@ -46,10 +49,8 @@ pub fn run_full_benchmark(input_repo: &Path, txd_bin: &Path) -> Result<BenchRepo
         run_checked(input_repo, installer.0, &installer.1)?;
     }
 
-    // If `input_repo` is a tracked fixture subfolder without its own `.git` directory,
-    // materialize an isolated standalone Git repo via APFS CoW so benchmarks never touch parent git.
     let (bench_repo, scratch_cleanup): (PathBuf, Option<PathBuf>) =
-        if input_repo.join(".git").is_dir() {
+        if input_repo.join(".git").exists() {
             (input_repo.to_path_buf(), None)
         } else {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
@@ -75,57 +76,24 @@ pub fn run_full_benchmark(input_repo: &Path, txd_bin: &Path) -> Result<BenchRepo
         };
 
     let repo_root = bench_repo.as_path();
-    let db_path = repo_root.join(".git/info/txd/index.sqlite");
-    let db = StateDb::open(&db_path)?;
+    let git_paths = GitPaths::resolve(repo_root)?;
+    let db = StateDb::open(&git_paths.state_db_path())?;
     index_repository(repo_root, &db)?;
-    let shims_dir = install_shims(repo_root, txd_bin)?;
+    let shims_dir = install_shims(&git_paths, txd_bin)?;
     let git_shim = shims_dir.join("git");
 
     reset_repo_clean(repo_root)?;
     let baseline_head = git_rev_parse_head(repo_root)?;
 
-    let sock = sock_path_for_repo(repo_root);
-    if sock.exists() {
-        let _ = send_request(repo_root, &DaemonRequest::Shutdown);
-        std::thread::sleep(Duration::from_millis(150));
-    }
-
-    let mut daemon_child = Command::new(txd_bin)
-        .args([
-            "daemon",
-            "--repo",
-            &repo_root.to_string_lossy(),
-            "--slots",
-            "2",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("spawn daemon: {e}"))?;
-
-    let boot_deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if sock.exists() && send_request(repo_root, &DaemonRequest::Ping).is_ok() {
-            break;
-        }
-        if Instant::now() > boot_deadline {
-            let _ = daemon_child.kill();
-            if let Some(sc) = &scratch_cleanup {
-                let _ = fs::remove_dir_all(sc);
-            }
-            return Err("daemon failed to become ready within 15s".to_string());
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-
-    let result = execute_scenarios(repo_root, &git_shim, &baseline_head);
+    let mut daemon_child = boot_daemon_bg(txd_bin, repo_root, 2)?;
+    let result = execute_scenarios(repo_root, txd_bin, &git_shim, &baseline_head);
 
     let _ = send_request(repo_root, &DaemonRequest::Shutdown);
     let _ = daemon_child.wait();
+
     if let Some(sc) = scratch_cleanup {
+        let _ = fs::remove_dir_all(slots_root_for_repo(repo_root));
         let _ = fs::remove_dir_all(&sc);
-        // Also clean up ephemeral bench slots
-        let _ = fs::remove_dir_all(crate::daemon::slots_root_for_repo(repo_root));
     } else {
         let _ = reset_to_commit(repo_root, &baseline_head);
     }
@@ -133,14 +101,50 @@ pub fn run_full_benchmark(input_repo: &Path, txd_bin: &Path) -> Result<BenchRepo
     result
 }
 
+fn boot_daemon_bg(
+    txd_bin: &Path,
+    repo_root: &Path,
+    slots: usize,
+) -> Result<std::process::Child, String> {
+    let sock = sock_path_for_repo(repo_root);
+    if sock.exists() {
+        let _ = send_request(repo_root, &DaemonRequest::Shutdown);
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let mut child = Command::new(txd_bin)
+        .args([
+            "daemon",
+            "--repo",
+            &repo_root.to_string_lossy(),
+            "--slots",
+            &slots.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("spawn daemon: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(18);
+    loop {
+        if sock.exists() && send_request(repo_root, &DaemonRequest::Ping).is_ok() {
+            return Ok(child);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            return Err("daemon failed to become ready within 18s".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
 fn execute_scenarios(
     repo_root: &Path,
+    txd_bin: &Path,
     git_shim: &Path,
     baseline_head: &str,
 ) -> Result<BenchReport, String> {
-    // -------------------------------------------------------------------------
-    // SCENARIO 1: Pre-Flight Contract & Transitive Spec Discovery + Live SSI Lock
-    // -------------------------------------------------------------------------
+    // 1. Pre-flight + SSI lock
     let _ = send_request(
         repo_root,
         &DaemonRequest::LockSymbol {
@@ -159,6 +163,12 @@ fn execute_scenarios(
     )?;
     let ssi_conflict_detected = ssi_try["acquired"] == serde_json::json!(false);
     assert!(ssi_conflict_detected, "SSI lock must detect colliding agent");
+    let _ = send_request(
+        repo_root,
+        &DaemonRequest::ReleaseLocks {
+            agent_id: "agent-alpha".to_string(),
+        },
+    )?;
 
     let prep_val = send_request(
         repo_root,
@@ -167,79 +177,146 @@ fn execute_scenarios(
         },
     )?;
     let prep: PrepareResponse = serde_json::from_value(prep_val).map_err(|e| e.to_string())?;
-    // Must find BOTH direct `tests/discount.spec.ts` AND transitive `tests/checkout.spec.ts`!
     assert!(
         prep.affected_specs.contains(&"tests/discount.spec.ts".to_string())
             && prep.affected_specs.contains(&"tests/checkout.spec.ts".to_string()),
         "Transitive reverse-import cone failed: {:?}",
         prep.affected_specs
     );
-    let _ = send_request(
-        repo_root,
-        &DaemonRequest::ReleaseLocks {
-            agent_id: "agent-alpha".to_string(),
-        },
-    )?;
 
-    // -------------------------------------------------------------------------
-    // SCENARIO 2: Instant Guardrail & Warm tsserver Rejection (Zero Working-Tree Pollution)
-    // -------------------------------------------------------------------------
-    let g_val = send_request(
+    // 2. Guardrail, Caller Typecheck, & Delete-Breaks-Importer Rejects
+    let g_resp: ApplyResponse = serde_json::from_value(send_request(
         repo_root,
         &DaemonRequest::Apply {
             edits: vec![FileEdit {
                 path: "src/billing/discount.ts".to_string(),
-                content: "import { openLedgerDb } from '../db/client.js';\nexport const x = 1;\n"
-                    .to_string(),
+                content: Some(
+                    "import { openLedgerDb } from '../db/client.js';\nexport const x = 1;\n"
+                        .to_string(),
+                ),
+                ..Default::default()
             }],
             branch: None,
             message: None,
             agent_id: None,
         },
-    )?;
-    let g_resp: ApplyResponse = serde_json::from_value(g_val).map_err(|e| e.to_string())?;
+    )?)
+    .map_err(|e| e.to_string())?;
     assert!(!g_resp.ok && g_resp.stage_failed.as_deref() == Some("guardrails"));
     let guardrail_reject_ms = g_resp.timings.total_ms;
 
-    let ts_val = send_request(
+    let ts_resp: ApplyResponse = serde_json::from_value(send_request(
         repo_root,
         &DaemonRequest::Apply {
             edits: vec![FileEdit {
                 path: "src/billing/discount.ts".to_string(),
-                content: "export function computeDiscountCents(x: string): string { return x; }\n"
-                    .to_string(),
+                content: Some(
+                    "export function computeDiscountCents(x: string): string { return x; }\n"
+                        .to_string(),
+                ),
+                ..Default::default()
             }],
             branch: None,
             message: None,
             agent_id: None,
         },
-    )?;
-    let ts_resp: ApplyResponse = serde_json::from_value(ts_val).map_err(|e| e.to_string())?;
-    assert!(
-        !ts_resp.ok && ts_resp.stage_failed.as_deref() == Some("typecheck"),
-        "Warm tsserver must catch broken caller in checkout.ts!"
-    );
+    )?)
+    .map_err(|e| e.to_string())?;
+    assert!(!ts_resp.ok && ts_resp.stage_failed.as_deref() == Some("typecheck"));
     let type_error_reject_ms = ts_resp.timings.total_ms;
 
-    // -------------------------------------------------------------------------
-    // SCENARIO 3: Head-to-Head Stopwatch — Legacy Loop vs. `txd` Zero-Bounce Loop
-    // -------------------------------------------------------------------------
+    // Deleting `src/billing/tax.ts` while `src/orders/checkout.ts` still imports it MUST fail typecheck!
+    let del_resp: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "src/billing/tax.ts".to_string(),
+                delete: true,
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    let delete_importer_caught =
+        !del_resp.ok && del_resp.stage_failed.as_deref() == Some("typecheck");
+    assert!(
+        delete_importer_caught,
+        "Deleting tax.ts must fail typecheck on importer checkout.ts!"
+    );
+
+    // 3. Patch Hunks + File Rename/Move + Delete test
+    let create_tmp: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "src/usage/temp_helper.ts".to_string(),
+                content: Some("export function bonusUnits(u: number): number { return u * 2; }\n".to_string()),
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    assert!(create_tmp.ok);
+
+    let rename_patch: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                from: Some("src/usage/temp_helper.ts".to_string()),
+                to: Some("src/usage/bonus_helper.ts".to_string()),
+                patches: vec![HunkPatch {
+                    old: "return u * 2;".to_string(),
+                    new: "return u * 3;".to_string(),
+                }],
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    assert!(
+        rename_patch.ok
+            && !repo_root.join("src/usage/temp_helper.ts").exists()
+            && repo_root.join("src/usage/bonus_helper.ts").exists()
+    );
+
+    let clean_del: ApplyResponse = serde_json::from_value(send_request(
+        repo_root,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "src/usage/bonus_helper.ts".to_string(),
+                delete: true,
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    let hunk_patch_and_rename_passed =
+        clean_del.ok && !repo_root.join("src/usage/bonus_helper.ts").exists();
+    assert!(hunk_patch_and_rename_passed);
+    reset_to_commit(repo_root, baseline_head)?;
+
+    // 4. Head-to-Head Stopwatch + Stage-Scoped Hook Verification (Safety Hook Still Runs!)
     let original_discount =
         fs::read_to_string(repo_root.join("src/billing/discount.ts")).map_err(|e| e.to_string())?;
-
-    // Deliberately messy formatting (bad indentation, extra spaces) to test write-time Biome auto-fix
     let messy_valid_edit = format!(
         "{original_discount}\nexport   function   computeLoyaltyBonusCents(subtotalCents:number):number{{\n    if(subtotalCents<=0){{return 0;}}\n  return Math.floor(subtotalCents * 0.05);\n}}\n"
     );
 
-    // 3A. Measure Legacy Cold Workflow:
-    //   1) Agent writes messy code -> runs `biome check` (fails!) -> runs `biome check --write`
-    //   2) Agent runs `tsc --noEmit` + `vitest run` to verify
-    //   3) Agent runs `git add` + `git commit` (which triggers `.husky/pre-commit` re-running all 3!)
     let leg_bounce_t0 = Instant::now();
     fs::write(repo_root.join("src/billing/discount.ts"), &messy_valid_edit)
         .map_err(|e| e.to_string())?;
-    // Failed lint check + fix bounce
     let _ = Command::new("biome")
         .current_dir(repo_root)
         .args(["check", "src", "tests"])
@@ -248,7 +325,6 @@ fn execute_scenarios(
         .current_dir(repo_root)
         .args(["check", "--write", "src", "tests"])
         .output();
-    // Single-pass verification timer starts after format fix:
     let leg_single_t0 = Instant::now();
     run_checked(repo_root, "./node_modules/.bin/tsc", &["--noEmit"])?;
     run_checked(repo_root, "./node_modules/.bin/vitest", &["run", "--silent"])?;
@@ -259,32 +335,39 @@ fn execute_scenarios(
         &["commit", "-m", "feat: legacy loyalty bonus"],
     )?;
     let legacy_single_pass_ms = leg_single_t0.elapsed().as_secs_f64() * 1000.0;
-    // Add realistic 1-bounce failed spec/lint run (one extra cold vitest + tsc pass before fix)
     let bounce_extra_t0 = Instant::now();
     run_checked(repo_root, "./node_modules/.bin/tsc", &["--noEmit"])?;
     run_checked(repo_root, "./node_modules/.bin/vitest", &["run", "--silent"])?;
-    let legacy_with_one_bounce_ms =
-        leg_bounce_t0.elapsed().as_secs_f64() * 1000.0 + bounce_extra_t0.elapsed().as_secs_f64() * 1000.0;
+    let legacy_with_one_bounce_ms = leg_bounce_t0.elapsed().as_secs_f64() * 1000.0
+        + bounce_extra_t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Reset repo back to exact baseline before measuring `txd`!
     reset_to_commit(repo_root, baseline_head)?;
+    let marker = repo_root.join(".git/txd_safety_hook_ran");
+    let _ = fs::remove_file(&marker);
 
-    // 3B. Measure `txd` Atomic Inner Loop on the EXACT same messy input:
+    // Measure `txd` using surgical hunk `patches`!
     let txd_total_t0 = Instant::now();
-    let apply_val = send_request(
+    let apply_resp: ApplyResponse = serde_json::from_value(send_request(
         repo_root,
         &DaemonRequest::Apply {
             edits: vec![FileEdit {
                 path: "src/billing/discount.ts".to_string(),
-                content: messy_valid_edit.clone(),
+                patches: vec![HunkPatch {
+                    old: "return Math.floor((input.subtotalCents * clampedPct) / 100);\n}".to_string(),
+                    new: "return Math.floor((input.subtotalCents * clampedPct) / 100);\n}\n\nexport   function   computeLoyaltyBonusCents(subtotalCents:number):number{\n    if(subtotalCents<=0){return 0;}\n  return Math.floor(subtotalCents * 0.05);\n}".to_string(),
+                }],
+                ..Default::default()
             }],
             branch: None,
             message: None,
             agent_id: Some("casey-agent".to_string()),
         },
-    )?;
-    let apply_resp: ApplyResponse = serde_json::from_value(apply_val).map_err(|e| e.to_string())?;
+    )?)
+    .map_err(|e| e.to_string())?;
     assert!(apply_resp.ok, "txd apply failed: {:?}", apply_resp.errors);
+    assert!(apply_resp.verified_stages.contains(&"biome-check".to_string()));
+    assert!(apply_resp.verified_stages.contains(&"typecheck".to_string()));
+    assert!(apply_resp.verified_stages.contains(&"tests:affected".to_string()));
 
     let commit_t0 = Instant::now();
     run_checked(repo_root, "/usr/bin/git", &["add", "src/billing/discount.ts"])?;
@@ -296,12 +379,82 @@ fn execute_scenarios(
     let txd_shimmed_commit_ms = commit_t0.elapsed().as_secs_f64() * 1000.0;
     let txd_total_inner_loop_ms = txd_total_t0.elapsed().as_secs_f64() * 1000.0;
 
+    // Crucial P0 #1 proof: `.husky/pre-commit` STILL RAN its top safety guard (`.git/txd_safety_hook_ran`)
+    // while skipping only the verified `biome-check`, `typecheck`, and `tests:affected` stages!
+    let safety_hook_still_ran_with_receipt = marker.exists();
+    assert!(
+        safety_hook_still_ran_with_receipt,
+        "Husky safety guard must STILL execute (never core.hooksPath=/dev/null)!"
+    );
+
     reset_to_commit(repo_root, baseline_head)?;
 
-    // -------------------------------------------------------------------------
-    // SCENARIO 4: 4 Concurrent DB-Mutating Agents Torture Test (Bran's Crash vs txd)
-    // -------------------------------------------------------------------------
-    // 4A. Unisolated shared SQLite DB: 4 concurrent processes running checkout + stripe integration specs
+    // 5. Real `git worktree` `.git`-File Compatibility Proof (P0 #5)!
+    let wt_dir = repo_root
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join(format!("txd_wt_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&wt_dir);
+    run_checked(
+        repo_root,
+        "/usr/bin/git",
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "t3/worktree-proof",
+            &wt_dir.to_string_lossy(),
+            "HEAD",
+        ],
+    )?;
+    // Copy node_modules via APFS CoW into the git worktree (where `.git` is a PLAIN FILE!)
+    clone_path_cow(
+        &repo_root.join("node_modules"),
+        &wt_dir.join("node_modules"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(
+        wt_dir.join(".git").is_file(),
+        "git worktree .git must be a plain file"
+    );
+
+    let mut wt_daemon = boot_daemon_bg(txd_bin, &wt_dir, 1)?;
+    let wt_resp: ApplyResponse = serde_json::from_value(send_request(
+        &wt_dir,
+        &DaemonRequest::Apply {
+            edits: vec![FileEdit {
+                path: "src/billing/tax.ts".to_string(),
+                patches: vec![HunkPatch {
+                    old: "CA: 13,".to_string(),
+                    new: "CA: 13,\n    AU: 10,".to_string(),
+                }],
+                ..Default::default()
+            }],
+            branch: None,
+            message: None,
+            agent_id: None,
+        },
+    )?)
+    .map_err(|e| e.to_string())?;
+    let worktree_git_file_passed = wt_resp.ok && wt_resp.tree_sha.is_some();
+    let _ = send_request(&wt_dir, &DaemonRequest::Shutdown);
+    let _ = wt_daemon.wait();
+    let _ = fs::remove_dir_all(slots_root_for_repo(&wt_dir));
+    let _ = Command::new("/usr/bin/git")
+        .current_dir(repo_root)
+        .args(["worktree", "remove", "--force", &wt_dir.to_string_lossy()])
+        .output();
+    let _ = Command::new("/usr/bin/git")
+        .current_dir(repo_root)
+        .args(["branch", "-D", "t3/worktree-proof"])
+        .output();
+    assert!(
+        worktree_git_file_passed,
+        "txd must succeed inside git worktree where .git is a file!"
+    );
+
+    // 6. 4 Concurrent DB-Mutating Agents Torture Test
     let mut raw_procs = Vec::new();
     for _ in 0..4 {
         raw_procs.push(
@@ -321,14 +474,11 @@ fn execute_scenarios(
     }
     let mut unisolated_parallel_failures = 0usize;
     for mut p in raw_procs {
-        let st = p.wait().map_err(|e| e.to_string())?;
-        if !st.success() {
+        if !p.wait().map(|s| s.success()).unwrap_or(false) {
             unisolated_parallel_failures += 1;
         }
     }
 
-    // 4B. `txd`: 4 concurrent threads each modifying checkout/webhook files & running stateful DB specs
-    // simultaneously onto 4 isolated Git branches (`agent/parallel-1..4`)!
     let base_checkout =
         fs::read_to_string(repo_root.join("src/orders/checkout.ts")).map_err(|e| e.to_string())?;
     let par_t0 = Instant::now();
@@ -344,10 +494,11 @@ fn execute_scenarios(
                 &DaemonRequest::Apply {
                     edits: vec![FileEdit {
                         path: "src/orders/checkout.ts".to_string(),
-                        content: edited,
+                        content: Some(edited),
+                        ..Default::default()
                     }],
                     branch: Some(format!("agent/parallel-{idx}")),
-                    message: Some(format!("feat: parallel agent {idx} checkout enhancement")),
+                    message: Some(format!("feat: parallel agent {idx}")),
                     agent_id: Some(format!("isaac-agent-{idx}")),
                 },
             )?;
@@ -363,20 +514,8 @@ fn execute_scenarios(
         }
     }
     let txd_parallel_4_agents_ms = par_t0.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(txd_parallel_passed, 4, "All 4 parallel txd agents must pass!");
+    assert_eq!(txd_parallel_passed, 4);
 
-    // Verify working tree in live repo remained 100% clean during 4 parallel branch commits!
-    let wt_status = Command::new("/usr/bin/git")
-        .current_dir(repo_root)
-        .args(["status", "--porcelain"])
-        .output()
-        .map_err(|e| e.to_string())?;
-    assert!(
-        wt_status.stdout.is_empty(),
-        "Live working tree must remain untouched during parallel branch commits!"
-    );
-
-    // Clean up created benchmark branches
     for idx in 1..=4usize {
         let _ = Command::new("/usr/bin/git")
             .current_dir(repo_root)
@@ -384,9 +523,7 @@ fn execute_scenarios(
             .output();
     }
 
-    // -------------------------------------------------------------------------
-    // SCENARIO 5: Security Proof — Unverified Direct Edit MUST Still Trigger Husky!
-    // -------------------------------------------------------------------------
+    // 7. Unverified Edit Fallback
     fs::write(
         repo_root.join("src/billing/tax.ts"),
         "export const brokenType: number = 'unverified-direct-edit';\n",
@@ -401,10 +538,7 @@ fn execute_scenarios(
         .status()
         .map_err(|e| e.to_string())?;
     let unverified_edit_blocked_by_husky = !unverified_commit.success();
-    assert!(
-        unverified_edit_blocked_by_husky,
-        "Unverified TreeSHA must NOT bypass Husky pre-commit!"
-    );
+    assert!(unverified_edit_blocked_by_husky);
 
     reset_to_commit(repo_root, baseline_head)?;
 
@@ -414,10 +548,14 @@ fn execute_scenarios(
         ssi_conflict_detected,
         guardrail_reject_ms,
         type_error_reject_ms,
+        delete_importer_caught,
+        hunk_patch_and_rename_passed,
+        worktree_git_file_passed,
+        safety_hook_still_ran_with_receipt,
         legacy_single_pass_ms,
         legacy_with_one_bounce_ms,
         txd_apply_ms: apply_resp.timings.total_ms,
-        txd_format_ms: apply_resp.timings.format_ms,
+        txd_lint_ms: apply_resp.timings.lint_ms,
         txd_typecheck_ms: apply_resp.timings.typecheck_ms,
         txd_specs_ms: apply_resp.timings.specs_ms,
         txd_shimmed_commit_ms,

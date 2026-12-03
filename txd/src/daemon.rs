@@ -1,12 +1,17 @@
-use crate::cow::promote_files_atomic;
+use crate::cow::promote_mutations_atomic;
 use crate::db::{SpecAssertion, StateDb, SymbolLock};
 use crate::git_tree::{
-    commit_sandbox_to_branch, compute_lockfile_hash, compute_sandbox_tree_sha,
+    GitPaths, commit_sandbox_to_branch, compute_lockfile_hash, compute_sandbox_tree_sha,
 };
-use crate::spec_index::index_repository;
-use crate::warm_ts::WarmTsServer;
+use crate::invariants::{InvariantEngine, InvariantGuidance};
+use crate::spec_index::{
+    WorkspaceTestMeta, compute_impact_plan, discover_workspace_meta, index_repository,
+};
+use crate::warm_ts::{WarmTsServer, maybe_run_route_typegen};
 use crate::warm_vitest::SlotPool;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -18,8 +23,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-/// Simple counting semaphore to cap concurrent OS subprocesses (e.g. Biome formatters)
-/// during massive 100+ agent swarm bursts.
 pub struct CountingSemaphore {
     avail: Mutex<usize>,
     cv: Condvar,
@@ -54,7 +57,29 @@ impl CountingSemaphore {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HunkPatch {
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileEdit {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub patches: Vec<HunkPatch>,
+    #[serde(default)]
+    pub delete: bool,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormattedFile {
     pub path: String,
     pub content: String,
 }
@@ -91,12 +116,13 @@ pub struct PrepareResponse {
     pub affected_specs: Vec<String>,
     pub spec_invariants: Vec<SpecAssertion>,
     pub active_locks: Vec<SymbolLock>,
-    pub files: Vec<FileEdit>,
+    pub invariant_guidance: InvariantGuidance,
+    pub files: Vec<FormattedFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplyTimings {
-    pub format_ms: f64,
+    pub lint_ms: f64,
     pub typecheck_ms: f64,
     pub specs_ms: f64,
     pub git_receipt_ms: f64,
@@ -109,18 +135,23 @@ pub struct ApplyResponse {
     pub stage_failed: Option<String>,
     pub errors: Vec<String>,
     pub slot_used: usize,
+    pub verified_stages: Vec<String>,
     pub affected_specs_run: Vec<String>,
     pub passed_tests: usize,
     pub tree_sha: Option<String>,
     pub commit_sha: Option<String>,
     pub branch: Option<String>,
-    pub formatted_files: Vec<FileEdit>,
+    pub formatted_files: Vec<FormattedFile>,
+    pub deleted_files: Vec<String>,
     pub timings: ApplyTimings,
 }
 
 pub struct DaemonState {
-    pub repo_root: PathBuf,
+    pub git_paths: GitPaths,
     pub db: Mutex<StateDb>,
+    pub invariants: InvariantEngine,
+    pub ws_meta: WorkspaceTestMeta,
+    pub eslint_matcher: Option<GlobSet>,
     pub lockfile_sha: String,
     pub ts: Mutex<WarmTsServer>,
     pub slots: SlotPool,
@@ -129,29 +160,28 @@ pub struct DaemonState {
     pub shutdown: AtomicBool,
 }
 
-pub fn sock_path_for_repo(repo_root: &Path) -> PathBuf {
-    // Keep Unix socket path <104 bytes (Darwin sockaddr_un SUN_LEN limit) regardless of repo path depth
+pub fn sock_path_for_repo(worktree_root: &Path) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let repo_hash = &blake3::hash(repo_root.to_string_lossy().as_bytes()).to_hex()[..12];
+    let repo_hash = &blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex()[..12];
     PathBuf::from(home)
         .join(".txd/socks")
         .join(format!("{repo_hash}.sock"))
 }
 
-pub fn db_path_for_repo(repo_root: &Path) -> PathBuf {
-    repo_root.join(".git/info/txd/index.sqlite")
-}
-
-pub fn slots_root_for_repo(repo_root: &Path) -> PathBuf {
+pub fn slots_root_for_repo(worktree_root: &Path) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/shared".to_string());
-    let repo_hash = &blake3::hash(repo_root.to_string_lossy().as_bytes()).to_hex()[..12];
+    let repo_hash = &blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex()[..12];
     PathBuf::from(home).join(".txd/slots").join(repo_hash)
 }
 
-pub fn run_daemon(repo_root: &Path, slot_count: usize) -> Result<(), String> {
-    let db_path = db_path_for_repo(repo_root);
-    let db = StateDb::open(&db_path)?;
+pub fn run_daemon(git_paths: &GitPaths, slot_count: usize) -> Result<(), String> {
+    let repo_root = git_paths.worktree_root.as_path();
+    let db = StateDb::open(&git_paths.state_db_path())?;
     index_repository(repo_root, &db)?;
+
+    let invariants = InvariantEngine::load(repo_root);
+    let ws_meta = discover_workspace_meta(repo_root);
+    let eslint_matcher = build_eslint_matcher(repo_root);
 
     let sock_path = sock_path_for_repo(repo_root);
     if sock_path.exists() {
@@ -164,14 +194,17 @@ pub fn run_daemon(repo_root: &Path, slot_count: usize) -> Result<(), String> {
     let slots_root = slots_root_for_repo(repo_root);
     let ts_root = repo_root.to_path_buf();
     let ts_handle = std::thread::spawn(move || WarmTsServer::spawn_and_warm(&ts_root));
-    let slots = SlotPool::new(repo_root, &slots_root, slot_count)?;
+    let slots = SlotPool::new(repo_root, &slots_root, slot_count, &ws_meta)?;
     let ts = ts_handle
         .join()
         .map_err(|_| "tsserver warm thread panicked".to_string())??;
 
     let state = Arc::new(DaemonState {
-        repo_root: repo_root.to_path_buf(),
+        git_paths: git_paths.clone(),
         db: Mutex::new(db),
+        invariants,
+        ws_meta: ws_meta.clone(),
+        eslint_matcher,
         lockfile_sha: compute_lockfile_hash(repo_root),
         ts: Mutex::new(ts),
         slots,
@@ -182,9 +215,10 @@ pub fn run_daemon(repo_root: &Path, slot_count: usize) -> Result<(), String> {
 
     let listener = UnixListener::bind(&sock_path).map_err(|e| format!("bind sock: {e}"))?;
     eprintln!(
-        "[txd] ready on {} ({} warm CoW slots + warm tsserver)",
+        "[txd] ready on {} ({} {} CoW slots + multi-tsconfig tsserver)",
         sock_path.display(),
-        slot_count
+        slot_count,
+        if ws_meta.is_bun_runner { "bun" } else { "vitest" }
     );
 
     for stream in listener.incoming() {
@@ -206,10 +240,14 @@ pub fn run_daemon(repo_root: &Path, slot_count: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Connects to `daemon.sock` with micro-backoff retry when >128 simultaneous swarm threads
-/// transiently saturate Darwin's `kern.ipc.somaxconn = 128` listen queue.
-pub fn send_request(repo_root: &Path, req: &DaemonRequest) -> Result<serde_json::Value, String> {
-    let sock = sock_path_for_repo(repo_root);
+pub fn send_request(worktree_root: &Path, req: &DaemonRequest) -> Result<serde_json::Value, String> {
+    // Auto-start background `txd daemon` on first `Prepare` / `Apply` / `LockSymbol` if not running!
+    let sock = sock_path_for_repo(worktree_root);
+    let can_autostart = !matches!(req, DaemonRequest::Ping | DaemonRequest::Shutdown);
+    if can_autostart && UnixStream::connect(&sock).is_err() {
+        spawn_detached_daemon(worktree_root)?;
+    }
+
     let mut last_err = String::new();
     let mut stream_opt = None;
 
@@ -252,6 +290,33 @@ pub fn send_request(repo_root: &Path, req: &DaemonRequest) -> Result<serde_json:
     let mut resp = String::new();
     reader.read_line(&mut resp).map_err(|e| e.to_string())?;
     serde_json::from_str(resp.trim()).map_err(|e| format!("invalid daemon JSON: {e}"))
+}
+
+fn spawn_detached_daemon(worktree_root: &Path) -> Result<(), String> {
+    let sock = sock_path_for_repo(worktree_root);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let _child = Command::new(exe)
+        .args([
+            "daemon",
+            "--repo",
+            &worktree_root.to_string_lossy(),
+            "--slots",
+            "2",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to auto-start txd daemon: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if sock.exists() && UnixStream::connect(&sock).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("timed out waiting for auto-started txd daemon".to_string())
 }
 
 fn handle_client(mut stream: UnixStream, state: &Arc<DaemonState>, sock_path: &Path) {
@@ -344,32 +409,30 @@ fn write_json<T: Serialize>(stream: &mut UnixStream, val: &T) -> std::io::Result
 
 pub fn execute_prepare(state: &DaemonState, paths: &[String]) -> Result<PrepareResponse, String> {
     let t0 = Instant::now();
-    let (affected_sources, affected_specs, spec_invariants, active_locks, target_exports) = {
+    let repo_root = state.git_paths.worktree_root.as_path();
+
+    let (impact, spec_invariants, active_locks, target_exports) = {
         let db = state.db.lock().unwrap();
-        let (affected_sources, affected_specs) = db.transitive_dependents(paths)?;
-        let spec_invariants = db.assertions_for_specs(&affected_specs)?;
-        let active_locks = db.locks_for_paths(&affected_sources)?;
+        let impact = compute_impact_plan(&db, &state.ws_meta, paths)?;
+        let spec_invariants = db.assertions_for_specs(&impact.affected_specs)?;
+        let active_locks = db.locks_for_paths(&impact.affected_sources)?;
 
         let mut target_exports = Vec::new();
-        for src in &affected_sources {
+        for src in &impact.affected_sources {
             for (sym, sig) in db.exports_for_file(src)? {
                 target_exports.push((src.clone(), sym, sig));
             }
         }
-        (
-            affected_sources,
-            affected_specs,
-            spec_invariants,
-            active_locks,
-            target_exports,
-        )
+        (impact, spec_invariants, active_locks, target_exports)
     };
+
+    let invariant_guidance = state.invariants.prepare_guidance(paths);
 
     let mut files = Vec::new();
     for p in paths {
-        let abs = state.repo_root.join(p);
+        let abs = repo_root.join(p);
         if let Ok(content) = fs::read_to_string(&abs) {
-            files.push(FileEdit {
+            files.push(FormattedFile {
                 path: p.clone(),
                 content,
             });
@@ -379,12 +442,126 @@ pub fn execute_prepare(state: &DaemonState, paths: &[String]) -> Result<PrepareR
     Ok(PrepareResponse {
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         target_exports,
-        affected_sources,
-        affected_specs,
+        affected_sources: impact.affected_sources,
+        affected_specs: impact.affected_specs,
         spec_invariants,
         active_locks,
+        invariant_guidance,
         files,
     })
+}
+
+fn resolve_mutations(
+    repo_root: &Path,
+    edits: Vec<FileEdit>,
+) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+    let mut virtual_fs: BTreeMap<String, String> = BTreeMap::new();
+    let mut deleted_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for edit in edits {
+        // 1. Rename / Move (`from` -> `to` or `path`)
+        if let Some(src_raw) = edit.from {
+            let src = src_raw.trim_start_matches("./").to_string();
+            let dst = edit
+                .to
+                .or_else(|| {
+                    if edit.path.is_empty() {
+                        None
+                    } else {
+                        Some(edit.path)
+                    }
+                })
+                .ok_or_else(|| format!("rename from '{src}' missing 'to' destination path"))?
+                .trim_start_matches("./")
+                .to_string();
+
+            let mut base_text = if let Some(mem) = virtual_fs.remove(&src) {
+                mem
+            } else {
+                fs::read_to_string(repo_root.join(&src))
+                    .map_err(|e| format!("rename source '{src}' not found: {e}"))?
+            };
+            deleted_set.insert(src);
+            deleted_set.remove(&dst);
+
+            if let Some(full) = edit.content {
+                base_text = full;
+            }
+            for (idx, patch) in edit.patches.iter().enumerate() {
+                let count = base_text.matches(&patch.old).count();
+                if count == 0 {
+                    return Err(format!(
+                        "{dst} (renamed): patch hunk #{} `old` snippet not found",
+                        idx + 1
+                    ));
+                }
+                if count > 1 {
+                    return Err(format!(
+                        "{dst} (renamed): patch hunk #{} `old` matched {count} locations — include 2-3 context lines to disambiguate",
+                        idx + 1
+                    ));
+                }
+                base_text = base_text.replacen(&patch.old, &patch.new, 1);
+            }
+            virtual_fs.insert(dst, base_text);
+            continue;
+        }
+
+        let target = edit.path.trim_start_matches("./").to_string();
+        if target.is_empty() {
+            return Err("FileEdit missing `path`".to_string());
+        }
+
+        // 2. Delete (`delete: true`)
+        if edit.delete {
+            virtual_fs.remove(&target);
+            deleted_set.insert(target);
+            continue;
+        }
+
+        // 3. Patch Hunks (`patches: [{ old, new }]`)
+        if !edit.patches.is_empty() {
+            let mut buf = if let Some(mem) = virtual_fs.get(&target) {
+                mem.clone()
+            } else {
+                fs::read_to_string(repo_root.join(&target))
+                    .map_err(|e| format!("cannot patch '{target}': {e}"))?
+            };
+            for (idx, patch) in edit.patches.iter().enumerate() {
+                let count = buf.matches(&patch.old).count();
+                if count == 0 {
+                    return Err(format!(
+                        "{target}: patch hunk #{} target snippet not found — re-call tx_prepare for latest file text",
+                        idx + 1
+                    ));
+                }
+                if count > 1 {
+                    return Err(format!(
+                        "{target}: patch hunk #{} matched {count} locations — include 2-3 surrounding context lines in `old`",
+                        idx + 1
+                    ));
+                }
+                buf = buf.replacen(&patch.old, &patch.new, 1);
+            }
+            deleted_set.remove(&target);
+            virtual_fs.insert(target, buf);
+            continue;
+        }
+
+        // 4. Full File Content (`content: "..."`)
+        if let Some(full) = edit.content {
+            deleted_set.remove(&target);
+            virtual_fs.insert(target, full);
+        } else {
+            return Err(format!(
+                "{target}: FileEdit must specify `content`, `patches`, `delete: true`, or `from`/`to`"
+            ));
+        }
+    }
+
+    let written: Vec<(String, String)> = virtual_fs.into_iter().collect();
+    let deleted: Vec<String> = deleted_set.into_iter().collect();
+    Ok((written, deleted))
 }
 
 fn execute_apply(
@@ -395,61 +572,141 @@ fn execute_apply(
     agent_id: Option<&str>,
 ) -> ApplyResponse {
     let total_t0 = Instant::now();
+    let repo_root = state.git_paths.worktree_root.as_path();
 
-    // 1. Bounded Biome AST formatting (capped via fmt_sem so 128 agents never fork-bomb OS)
-    let fmt_t0 = Instant::now();
-    let mut formatted_pairs: Vec<(PathBuf, String)> = Vec::with_capacity(edits.len());
-    let mut formatted_files: Vec<FileEdit> = Vec::with_capacity(edits.len());
+    // 1. Resolve patches, renames, deletions, and full writes (<0.5ms)
+    let (written_strings, deleted_strings) = match resolve_mutations(repo_root, edits) {
+        Ok(pair) => pair,
+        Err(e) => return fail_apply("patch", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+    };
 
-    {
-        let _permit = state.fmt_sem.acquire();
-        for edit in edits {
-            let formatted = format_with_biome(&state.repo_root, &edit.path, &edit.content)
-                .unwrap_or(edit.content);
-            formatted_pairs.push((PathBuf::from(&edit.path), formatted.clone()));
-            formatted_files.push(FileEdit {
-                path: edit.path,
-                content: formatted,
-            });
+    // 2. Synchronous `<1ms` `.claude/invariants.{yaml,json}` `pre_checks` + architectural guardrails
+    let inv_errors = state.invariants.check_files(&written_strings);
+    if !inv_errors.is_empty() {
+        return fail_apply("guardrails", inv_errors, 0, 0.0, 0.0, 0.0, total_t0);
+    }
+
+    // 3. Compute impact plan BEFORE mutating graph so deleted files still pull in all importers!
+    let mut all_seed_paths: Vec<String> = written_strings.iter().map(|(p, _)| p.clone()).collect();
+    for d in &deleted_strings {
+        if !all_seed_paths.contains(d) {
+            all_seed_paths.push(d.clone());
         }
     }
-    let format_ms = fmt_t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Discover transitive reverse-import cone (callers + affected specs) in <0.2ms
-    let seed_paths: Vec<String> = formatted_files.iter().map(|f| f.path.clone()).collect();
-    let (affected_sources, affected_specs) = match state
+    let impact = match state
         .db
         .lock()
         .unwrap()
-        .transitive_dependents(&seed_paths)
+        .pipe_impact(&state.ws_meta, &all_seed_paths)
     {
-        Ok(pair) => pair,
+        Ok(plan) => plan,
+        Err(e) => return fail_apply("spec_graph", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+    };
+
+    let mut verified_stages: Vec<String> = Vec::new();
+
+    // 4. Acquire bounded CoW Slot and stage mutations onto `slot.repo_dir`
+    let mut slot = state.slots.acquire();
+    let slot_used = slot.slot_id;
+
+    let initial_written_paths: Vec<(PathBuf, String)> = written_strings
+        .iter()
+        .map(|(p, c)| (PathBuf::from(p), c.clone()))
+        .collect();
+    let deleted_rel_paths: Vec<PathBuf> = deleted_strings.iter().map(PathBuf::from).collect();
+
+    let invalidated = match slot.stage_mutations(repo_root, &initial_written_paths, &deleted_rel_paths)
+    {
+        Ok(inv) => inv,
         Err(e) => {
-            return fail_apply("spec_graph", vec![e], 0, format_ms, 0.0, 0.0, total_t0);
+            return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0);
         }
     };
 
-    // 3. Synchronous structural guardrail rules (<0.5ms)
-    let guardrail_errors = check_compiled_guardrails(&formatted_files);
-    if !guardrail_errors.is_empty() {
-        return fail_apply(
-            "guardrails",
-            guardrail_errors,
-            0,
-            format_ms,
-            0.0,
-            0.0,
-            total_t0,
-        );
+    // 5. Run `biome check --write` + scoped `eslint` inside the CoW slot
+    let lint_t0 = Instant::now();
+    let mut formatted_pairs: Vec<(PathBuf, String)> = Vec::with_capacity(initial_written_paths.len());
+    let mut formatted_files: Vec<FormattedFile> = Vec::with_capacity(initial_written_paths.len());
+
+    {
+        let _permit = state.fmt_sem.acquire();
+        if let Err(biome_err) = run_biome_check_on_slot(&slot.repo_dir, &written_strings) {
+            let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
+            return fail_apply(
+                "biome-check",
+                vec![biome_err],
+                slot_used,
+                lint_ms,
+                0.0,
+                0.0,
+                total_t0,
+            );
+        }
+        verified_stages.push("biome-check".to_string());
+
+        if let Some(matcher) = &state.eslint_matcher {
+            if let Err(eslint_err) = run_scoped_eslint_on_slot(&slot.repo_dir, matcher, &written_strings)
+            {
+                let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
+                return fail_apply(
+                    "eslint",
+                    vec![eslint_err],
+                    slot_used,
+                    lint_ms,
+                    0.0,
+                    0.0,
+                    total_t0,
+                );
+            }
+            verified_stages.push("eslint".to_string());
+        }
     }
 
-    // 4. Warm tsserver semantic + syntactic typecheck across edits + callers
+    // Read back Biome-formatted/fixed buffers from `slot.repo_dir`
+    for (rel_str, _) in &written_strings {
+        let rel_pb = PathBuf::from(rel_str);
+        let text = fs::read_to_string(slot.repo_dir.join(&rel_pb)).unwrap_or_default();
+        formatted_pairs.push((rel_pb, text.clone()));
+        formatted_files.push(FormattedFile {
+            path: rel_str.clone(),
+            content: text,
+        });
+    }
+    let lint_ms = lint_t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 6. Optional pre-typecheck route codegen (`react-router typegen`) + warm multi-tsconfig `tsserver`
     let ts_t0 = Instant::now();
-    let mut check_cone = affected_sources.clone();
-    check_cone.extend(affected_specs.clone());
+    let mut all_changed_pb: Vec<PathBuf> =
+        formatted_pairs.iter().map(|(p, _)| p.clone()).collect();
+    all_changed_pb.extend(deleted_rel_paths.clone());
+
+    let mut ts_overrides = formatted_pairs.clone();
+    let generated_rel_paths: Vec<PathBuf> =
+        match maybe_run_route_typegen(&slot.repo_dir, &all_changed_pb) {
+            Ok(gen_files) => {
+                let paths = gen_files.iter().map(|(p, _)| p.clone()).collect();
+                ts_overrides.extend(gen_files);
+                paths
+            }
+            Err(e) => {
+                return fail_apply(
+                    "typegen",
+                    vec![e],
+                    slot_used,
+                    lint_ms,
+                    ts_t0.elapsed().as_secs_f64() * 1000.0,
+                    0.0,
+                    total_t0,
+                );
+            }
+        };
+
+    let mut check_cone = impact.affected_sources.clone();
+    check_cone.extend(impact.affected_specs.clone());
     let ts_errors = {
         let mut ts = state.ts.lock().unwrap();
-        match ts.check_in_memory(&formatted_pairs, &check_cone) {
+        match ts.check_in_memory(&ts_overrides, &deleted_rel_paths, &check_cone) {
             Ok(errs) => errs,
             Err(e) => vec![e],
         }
@@ -460,19 +717,18 @@ fn execute_apply(
         return fail_apply(
             "typecheck",
             ts_errors,
-            0,
-            format_ms,
+            slot_used,
+            lint_ms,
             typecheck_ms,
             0.0,
             total_t0,
         );
     }
+    verified_stages.push("typecheck".to_string());
 
-    // 5. Acquire bounded isolated CoW Slot + run ONLY affected specs in warm Vitest
+    // 7. Run affected suites (`Bun` with per-file isolated subprocesses OR warm `Vitest`)
     let spec_t0 = Instant::now();
-    let mut slot = state.slots.acquire();
-    let slot_used = slot.slot_id;
-    let spec_res = slot.prepare_and_run_specs(&state.repo_root, &formatted_pairs, &affected_specs);
+    let spec_res = slot.run_specs(&invalidated, &impact.affected_specs);
     let specs_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
 
     let outcome = match spec_res {
@@ -482,7 +738,7 @@ fn execute_apply(
                 "specs_runner",
                 vec![e],
                 slot_used,
-                format_ms,
+                lint_ms,
                 typecheck_ms,
                 specs_ms,
                 total_t0,
@@ -495,25 +751,31 @@ fn execute_apply(
             "specs",
             outcome.failures,
             slot_used,
-            format_ms,
+            lint_ms,
             typecheck_ms,
             specs_ms,
             total_t0,
         );
     }
+    verified_stages.push("tests:affected".to_string());
+    if impact.run_all_suites {
+        verified_stages.push("tests:all".to_string());
+    }
 
-    // 6. Compute TreeSHA, record cryptographic receipt in SQLite, and promote OR write branch ref
+    // 8. Compute TreeSHA, record stage-scoped receipts, and promote OR commit branch ref!
     let git_t0 = Instant::now();
-    let touched_paths: Vec<PathBuf> = formatted_pairs.iter().map(|(p, _)| p.clone()).collect();
+    let written_only_pb: Vec<PathBuf> = formatted_pairs.iter().map(|(p, _)| p.clone()).collect();
 
     let (tree_sha, commit_sha) = {
         let _guard = state.promote_lock.lock().unwrap();
         if let Some(br) = branch {
             let msg = message.unwrap_or("feat: verified agent transaction");
             match commit_sandbox_to_branch(
+                &state.git_paths,
                 &slot.repo_dir,
-                &state.repo_root,
-                &touched_paths,
+                &slot.slot_dir,
+                &written_only_pb,
+                &deleted_rel_paths,
                 br,
                 msg,
             ) {
@@ -523,7 +785,7 @@ fn execute_apply(
                         "git_branch",
                         vec![e],
                         slot_used,
-                        format_ms,
+                        lint_ms,
                         typecheck_ms,
                         specs_ms,
                         total_t0,
@@ -531,37 +793,52 @@ fn execute_apply(
                 }
             }
         } else {
-            let t_sha = match compute_sandbox_tree_sha(&slot.repo_dir, &touched_paths) {
+            let t_sha = match compute_sandbox_tree_sha(
+                &state.git_paths,
+                &slot.repo_dir,
+                &slot.slot_dir,
+                &written_only_pb,
+                &deleted_rel_paths,
+            ) {
                 Ok(s) => s,
                 Err(e) => {
                     return fail_apply(
                         "git_tree",
                         vec![e],
                         slot_used,
-                        format_ms,
+                        lint_ms,
                         typecheck_ms,
                         specs_ms,
                         total_t0,
                     );
                 }
             };
-            if let Err(e) = promote_files_atomic(&slot.repo_dir, &state.repo_root, &touched_paths) {
+            if let Err(e) = promote_mutations_atomic(
+                &slot.repo_dir,
+                repo_root,
+                &written_only_pb,
+                &deleted_rel_paths,
+            ) {
                 return fail_apply(
                     "promote",
                     vec![e.to_string()],
                     slot_used,
-                    format_ms,
+                    lint_ms,
                     typecheck_ms,
                     specs_ms,
                     total_t0,
                 );
             }
+            if !generated_rel_paths.is_empty() {
+                let _ =
+                    promote_mutations_atomic(&slot.repo_dir, repo_root, &generated_rel_paths, &[]);
+            }
             if let Ok(mut ts) = state.ts.lock() {
-                let _ = ts.reload_disk_files(&touched_paths);
+                let _ = ts.reload_disk_files(&written_only_pb, &deleted_rel_paths);
             }
             {
                 let db = state.db.lock().unwrap();
-                let _ = index_repository(&state.repo_root, &db);
+                let _ = index_repository(repo_root, &db);
             }
             (t_sha, None)
         }
@@ -569,7 +846,12 @@ fn execute_apply(
 
     {
         let db = state.db.lock().unwrap();
-        let _ = db.record_receipt(&tree_sha, &state.lockfile_sha, affected_specs.len());
+        let _ = db.record_stage_receipts(
+            &tree_sha,
+            &state.lockfile_sha,
+            &verified_stages,
+            impact.affected_specs.len(),
+        );
         if let Some(aid) = agent_id {
             let _ = db.release_agent_locks(aid);
         }
@@ -583,14 +865,16 @@ fn execute_apply(
         stage_failed: None,
         errors: Vec::new(),
         slot_used,
-        affected_specs_run: affected_specs,
+        verified_stages,
+        affected_specs_run: impact.affected_specs,
         passed_tests: outcome.passed_tests,
         tree_sha: Some(tree_sha),
         commit_sha,
         branch: branch.map(String::from),
         formatted_files,
+        deleted_files: deleted_strings,
         timings: ApplyTimings {
-            format_ms,
+            lint_ms,
             typecheck_ms,
             specs_ms,
             git_receipt_ms,
@@ -599,11 +883,21 @@ fn execute_apply(
     }
 }
 
+impl StateDb {
+    fn pipe_impact(
+        &self,
+        meta: &WorkspaceTestMeta,
+        paths: &[String],
+    ) -> Result<crate::spec_index::ImpactPlan, String> {
+        compute_impact_plan(self, meta, paths)
+    }
+}
+
 fn fail_apply(
     stage: &str,
     errors: Vec<String>,
     slot_used: usize,
-    format_ms: f64,
+    lint_ms: f64,
     typecheck_ms: f64,
     specs_ms: f64,
     total_t0: Instant,
@@ -613,14 +907,16 @@ fn fail_apply(
         stage_failed: Some(stage.to_string()),
         errors,
         slot_used,
+        verified_stages: Vec::new(),
         affected_specs_run: Vec::new(),
         passed_tests: 0,
         tree_sha: None,
         commit_sha: None,
         branch: None,
         formatted_files: Vec::new(),
+        deleted_files: Vec::new(),
         timings: ApplyTimings {
-            format_ms,
+            lint_ms,
             typecheck_ms,
             specs_ms,
             git_receipt_ms: 0.0,
@@ -629,41 +925,128 @@ fn fail_apply(
     }
 }
 
-fn format_with_biome(repo_root: &Path, rel_path: &str, content: &str) -> Option<String> {
-    let mut child = Command::new("biome")
-        .current_dir(repo_root)
-        .args(["format", "--stdin-file-path", rel_path])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(content.as_bytes());
+fn run_biome_check_on_slot(slot_repo: &Path, written: &[(String, String)]) -> Result<(), String> {
+    let targets: Vec<&str> = written
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .filter(|p| {
+            p.ends_with(".ts")
+                || p.ends_with(".tsx")
+                || p.ends_with(".js")
+                || p.ends_with(".jsx")
+                || p.ends_with(".json")
+                || p.ends_with(".css")
+        })
+        .collect();
+
+    if targets.is_empty() {
+        return Ok(());
     }
-    let out = child.wait_with_output().ok()?;
-    if out.status.success() && !out.stdout.is_empty() {
-        String::from_utf8(out.stdout).ok()
+
+    let local_biome = slot_repo.join("node_modules/.bin/biome");
+    let biome_bin = if local_biome.is_file() {
+        local_biome
     } else {
-        None
+        PathBuf::from("biome")
+    };
+
+    let mut cmd = Command::new(biome_bin);
+    cmd.current_dir(slot_repo)
+        .args(["check", "--write", "--no-errors-on-unmatched"])
+        .args(&targets);
+    for (k, _) in std::env::vars() {
+        if k.starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
     }
+
+    let out = cmd.output().map_err(|e| format!("biome spawn: {e}"))?;
+    if !out.status.success() {
+        let diag = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return Err(diag.trim().to_string());
+    }
+    Ok(())
 }
 
-fn check_compiled_guardrails(edits: &[FileEdit]) -> Vec<String> {
-    let mut errs = Vec::new();
-    for edit in edits {
-        if edit.path.starts_with("src/billing/") && edit.content.contains("db/client") {
-            errs.push(format!(
-                "{}: [ARCH_BOUNDARY] src/billing/* must remain pure domain math; do not import db/client directly",
-                edit.path
-            ));
+fn build_eslint_matcher(repo_root: &Path) -> Option<GlobSet> {
+    let eslint_bin = repo_root.join("node_modules/.bin/eslint");
+    if !eslint_bin.is_file() {
+        return None;
+    }
+    let has_cfg = [
+        "eslint.config.js",
+        "eslint.config.mjs",
+        "eslint.config.cjs",
+        "eslint.config.ts",
+        ".eslintrc.js",
+        ".eslintrc.json",
+        ".eslintrc.cjs",
+    ]
+    .iter()
+    .any(|f| repo_root.join(f).is_file());
+    if !has_cfg {
+        return None;
+    }
+
+    let mut builder = GlobSetBuilder::new();
+    // Match sovereign-decks scoped pre-commit ESLint gates when apps/web + server exist
+    if repo_root.join("apps/web").is_dir() && repo_root.join("server").is_dir() {
+        for pat in [
+            "apps/web/app/components/**/*.tsx",
+            "apps/web/app/routes/**/*.tsx",
+            "server/src/**/*.ts",
+        ] {
+            if let Ok(g) = Glob::new(pat) {
+                builder.add(g);
+            }
         }
-        if edit.path.starts_with("src/billing/") && edit.content.contains("parseFloat(") {
-            errs.push(format!(
-                "{}: [MONEY_SAFETY] integer cents required in src/billing/*; parseFloat() is forbidden",
-                edit.path
-            ));
+    } else {
+        for pat in ["**/*.ts", "**/*.tsx"] {
+            if let Ok(g) = Glob::new(pat) {
+                builder.add(g);
+            }
         }
     }
-    errs
+    builder.build().ok()
+}
+
+fn run_scoped_eslint_on_slot(
+    slot_repo: &Path,
+    matcher: &GlobSet,
+    written: &[(String, String)],
+) -> Result<(), String> {
+    let targets: Vec<&str> = written
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .filter(|p| matcher.is_match(p))
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let eslint_bin = slot_repo.join("node_modules/.bin/eslint");
+    let mut cmd = Command::new(eslint_bin);
+    cmd.current_dir(slot_repo)
+        .arg("--no-warn-ignored")
+        .args(&targets);
+    for (k, _) in std::env::vars() {
+        if k.starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+
+    let out = cmd.output().map_err(|e| format!("eslint spawn: {e}"))?;
+    if !out.status.success() {
+        let diag = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return Err(diag.trim().to_string());
+    }
+    Ok(())
 }

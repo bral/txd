@@ -3,35 +3,134 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Computes exact Git tree SHA for `sandbox_repo` using an isolated temporary index file,
-/// guaranteeing zero `.git/index.lock` contention on the developer's live repo.
+/// Worktree-safe Git directory paths resolved via `git rev-parse`.
+/// Inside `git worktree` checkouts (such as T3 Code worktrees), `<worktree>/.git` is a plain file
+/// (`gitdir: ...`), NOT a directory—so all index/info paths must resolve through `git_dir` / `common_dir`.
+#[derive(Debug, Clone)]
+pub struct GitPaths {
+    pub worktree_root: PathBuf,
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+}
+
+impl GitPaths {
+    pub fn resolve(start_dir: &Path) -> Result<Self, String> {
+        let out = Command::new("/usr/bin/git")
+            .current_dir(start_dir)
+            .args([
+                "rev-parse",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            ])
+            .output()
+            .map_err(|e| format!("failed to run git rev-parse in {}: {e}", start_dir.display()))?;
+
+        if !out.status.success() {
+            return Err(format!(
+                "not a git repository ({}): {}",
+                start_dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() < 3 {
+            return Err("unexpected git rev-parse output".to_string());
+        }
+
+        let worktree_root = resolve_maybe_rel(start_dir, lines[0])?;
+        let git_dir = resolve_maybe_rel(start_dir, lines[1])?;
+        let common_dir = resolve_maybe_rel(start_dir, lines[2])?;
+
+        Ok(Self {
+            worktree_root,
+            git_dir,
+            common_dir,
+        })
+    }
+
+    pub fn txd_info_dir(&self) -> PathBuf {
+        self.common_dir.join("info/txd")
+    }
+
+    pub fn state_db_path(&self) -> PathBuf {
+        self.txd_info_dir().join("index.sqlite")
+    }
+
+    pub fn shims_dir(&self) -> PathBuf {
+        self.txd_info_dir().join("shims")
+    }
+}
+
+fn resolve_maybe_rel(base: &Path, raw: &str) -> Result<PathBuf, String> {
+    let p = Path::new(raw.trim());
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    };
+    abs.canonicalize()
+        .or_else(|_| Ok(abs))
+        .map_err(|e: std::io::Error| e.to_string())
+}
+
+/// Computes exact Git tree SHA for `sandbox_repo` using an isolated temporary index file stored
+/// in `scratch_dir` (never inside `sandbox_repo/.git`, which is a plain file in `git worktree`s!).
 pub fn compute_sandbox_tree_sha(
+    git_paths: &GitPaths,
     sandbox_repo: &Path,
-    touched_rel_paths: &[PathBuf],
+    scratch_dir: &Path,
+    written_rel_paths: &[PathBuf],
+    deleted_rel_paths: &[PathBuf],
 ) -> Result<String, String> {
-    let git_dir = sandbox_repo.join(".git");
-    let tx_index = git_dir.join(format!("txd_index_{}", std::process::id()));
-    let base_index = git_dir.join("index");
+    let tx_index = scratch_dir.join(format!(
+        "txd_idx_{}_{}",
+        std::process::id(),
+        now_nanos()
+    ));
+    let base_index = git_paths.git_dir.join("index");
     if base_index.exists() {
         fs::copy(&base_index, &tx_index).map_err(|e| e.to_string())?;
     }
 
-    let add_out = Command::new("/usr/bin/git")
-        .current_dir(sandbox_repo)
-        .env("GIT_INDEX_FILE", &tx_index)
-        .arg("add")
-        .arg("--")
-        .args(touched_rel_paths)
-        .output()
-        .map_err(|e| e.to_string())?;
+    if !deleted_rel_paths.is_empty() {
+        let rm_out = Command::new("/usr/bin/git")
+            .current_dir(sandbox_repo)
+            .env("GIT_DIR", &git_paths.git_dir)
+            .env("GIT_WORK_TREE", sandbox_repo)
+            .env("GIT_INDEX_FILE", &tx_index)
+            .args(["update-index", "--force-remove", "--"])
+            .args(deleted_rel_paths)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !rm_out.status.success() {
+            let _ = fs::remove_file(&tx_index);
+            return Err(String::from_utf8_lossy(&rm_out.stderr).into_owned());
+        }
+    }
 
-    if !add_out.status.success() {
-        let _ = fs::remove_file(&tx_index);
-        return Err(String::from_utf8_lossy(&add_out.stderr).into_owned());
+    if !written_rel_paths.is_empty() {
+        let add_out = Command::new("/usr/bin/git")
+            .current_dir(sandbox_repo)
+            .env("GIT_DIR", &git_paths.git_dir)
+            .env("GIT_WORK_TREE", sandbox_repo)
+            .env("GIT_INDEX_FILE", &tx_index)
+            .args(["add", "--"])
+            .args(written_rel_paths)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !add_out.status.success() {
+            let _ = fs::remove_file(&tx_index);
+            return Err(String::from_utf8_lossy(&add_out.stderr).into_owned());
+        }
     }
 
     let wt_out = Command::new("/usr/bin/git")
         .current_dir(sandbox_repo)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .env("GIT_WORK_TREE", sandbox_repo)
         .env("GIT_INDEX_FILE", &tx_index)
         .arg("write-tree")
         .output()
@@ -44,29 +143,25 @@ pub fn compute_sandbox_tree_sha(
     Ok(String::from_utf8_lossy(&wt_out.stdout).trim().to_string())
 }
 
-/// Writes all blobs & trees from `sandbox_repo` into `live_repo`'s object store and creates/updates
-/// `refs/heads/<branch_name>` via `git commit-tree` + `git update-ref` WITHOUT touching `live_repo`'s
-/// working directory or `.git/index`! Enables 4+ agents committing branches in true parallel.
+/// Commits verified writes, renames, and deletions from `sandbox_repo` directly onto
+/// `refs/heads/<branch_name>` without touching the live worktree or `.git/index`.
 pub fn commit_sandbox_to_branch(
+    git_paths: &GitPaths,
     sandbox_repo: &Path,
-    live_repo: &Path,
-    touched_rel_paths: &[PathBuf],
+    scratch_dir: &Path,
+    written_rel_paths: &[PathBuf],
+    deleted_rel_paths: &[PathBuf],
     branch_name: &str,
     message: &str,
 ) -> Result<(String, String), String> {
-    let live_git_dir = live_repo.join(".git");
-    let tx_index = live_git_dir.join(format!(
-        "txd_branch_idx_{}_{}",
+    let tx_index = scratch_dir.join(format!(
+        "txd_br_idx_{}_{}",
         branch_name.replace('/', "_"),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
+        now_nanos()
     ));
 
-    // Read current HEAD tree into isolated temp index inside live_repo/.git
     let read_out = Command::new("/usr/bin/git")
-        .current_dir(live_repo)
+        .current_dir(&git_paths.worktree_root)
         .env("GIT_INDEX_FILE", &tx_index)
         .args(["read-tree", "HEAD"])
         .output()
@@ -76,11 +171,24 @@ pub fn commit_sandbox_to_branch(
         return Err(String::from_utf8_lossy(&read_out.stderr).into_owned());
     }
 
-    // Hash each verified sandbox file directly into live_repo/.git/objects and update temp index
-    for rel in touched_rel_paths {
+    if !deleted_rel_paths.is_empty() {
+        let rm_out = Command::new("/usr/bin/git")
+            .current_dir(&git_paths.worktree_root)
+            .env("GIT_INDEX_FILE", &tx_index)
+            .args(["update-index", "--force-remove", "--"])
+            .args(deleted_rel_paths)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !rm_out.status.success() {
+            let _ = fs::remove_file(&tx_index);
+            return Err(String::from_utf8_lossy(&rm_out.stderr).into_owned());
+        }
+    }
+
+    for rel in written_rel_paths {
         let abs_sandbox_file = sandbox_repo.join(rel);
         let hash_out = Command::new("/usr/bin/git")
-            .current_dir(live_repo)
+            .current_dir(&git_paths.worktree_root)
             .arg("hash-object")
             .arg("-w")
             .arg(&abs_sandbox_file)
@@ -94,7 +202,7 @@ pub fn commit_sandbox_to_branch(
         let rel_str = rel.to_string_lossy().replace('\\', "/");
 
         let upd = Command::new("/usr/bin/git")
-            .current_dir(live_repo)
+            .current_dir(&git_paths.worktree_root)
             .env("GIT_INDEX_FILE", &tx_index)
             .args([
                 "update-index",
@@ -111,7 +219,7 @@ pub fn commit_sandbox_to_branch(
     }
 
     let wt_out = Command::new("/usr/bin/git")
-        .current_dir(live_repo)
+        .current_dir(&git_paths.worktree_root)
         .env("GIT_INDEX_FILE", &tx_index)
         .arg("write-tree")
         .output()
@@ -122,15 +230,9 @@ pub fn commit_sandbox_to_branch(
     }
     let tree_sha = String::from_utf8_lossy(&wt_out.stdout).trim().to_string();
 
-    let head_out = Command::new("/usr/bin/git")
-        .current_dir(live_repo)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let parent_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-
+    let parent_sha = head_commit_sha(&git_paths.worktree_root);
     let ct_out = Command::new("/usr/bin/git")
-        .current_dir(live_repo)
+        .current_dir(&git_paths.worktree_root)
         .args(["commit-tree", &tree_sha, "-p", &parent_sha, "-m", message])
         .output()
         .map_err(|e| e.to_string())?;
@@ -141,7 +243,7 @@ pub fn commit_sandbox_to_branch(
 
     let ref_name = format!("refs/heads/{branch_name}");
     let ur_out = Command::new("/usr/bin/git")
-        .current_dir(live_repo)
+        .current_dir(&git_paths.worktree_root)
         .args(["update-ref", &ref_name, &commit_sha])
         .output()
         .map_err(|e| e.to_string())?;
@@ -153,7 +255,7 @@ pub fn commit_sandbox_to_branch(
 }
 
 pub fn compute_lockfile_hash(repo_root: &Path) -> String {
-    for name in ["bun.lock", "pnpm-lock.yaml", "package-lock.json", "Cargo.lock"] {
+    for name in ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "package-lock.json", "Cargo.lock"] {
         let p = repo_root.join(name);
         if let Ok(bytes) = fs::read(&p) {
             return blake3::hash(&bytes).to_hex().to_string();
@@ -172,10 +274,13 @@ pub fn head_commit_sha(repo_root: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Installs PATH shims inside `.git/info/txd/shims/` so legacy agent shell commands
-/// (`git commit`, `git push`) skip redundant Husky hooks ONLY when a valid SQLite TreeSHA receipt exists.
-pub fn install_shims(repo_root: &Path, txd_bin: &Path) -> Result<PathBuf, String> {
-    let shims_dir = repo_root.join(".git/info/txd/shims");
+/// Installs stage-scoped PATH `git` shim inside `<common_dir>/info/txd/shims/`.
+/// NEVER sets `core.hooksPath=/dev/null`! Instead exports `TXD_TREE_SHA` and `TXD_VERIFIED_STAGES`
+/// (comma-separated, e.g. `biome-check,eslint,typecheck,tests:affected`) so `.husky/pre-commit` and
+/// `pre-push` keep running `gitleaks`, branch protection, `squawk`, `test:db`, and `review-hook.ts`,
+/// skipping ONLY the exact stages `txd` already proved for `(TreeSHA, LockfileSHA)`.
+pub fn install_shims(git_paths: &GitPaths, txd_bin: &Path) -> Result<PathBuf, String> {
+    let shims_dir = git_paths.shims_dir();
     fs::create_dir_all(&shims_dir).map_err(|e| e.to_string())?;
 
     let git_shim = shims_dir.join("git");
@@ -198,8 +303,12 @@ if [[ "$SUBCMD" == "commit" || "$SUBCMD" == "push" ]]; then
     TREE_SHA=$("$REAL_GIT" rev-parse "HEAD^{{tree}}" 2>/dev/null)
   fi
 
-  if [[ -n "$TREE_SHA" ]] && "$TXD_BIN" check-receipt "$TREE_SHA" >/dev/null 2>&1; then
-    export GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'"
+  if [[ -n "$TREE_SHA" ]]; then
+    STAGES=$("$TXD_BIN" verified-stages "$TREE_SHA" 2>/dev/null || true)
+    if [[ -n "$STAGES" ]]; then
+      export TXD_TREE_SHA="$TREE_SHA"
+      export TXD_VERIFIED_STAGES="$STAGES"
+    fi
   fi
 fi
 
@@ -210,10 +319,16 @@ exec "$REAL_GIT" "$@"
     fs::set_permissions(&git_shim, fs::Permissions::from_mode(0o755))
         .map_err(|e| e.to_string())?;
 
-    // Also install `txd` symlink in shims dir for convenience
     let txd_link = shims_dir.join("txd");
     let _ = fs::remove_file(&txd_link);
     let _ = std::os::unix::fs::symlink(txd_bin, &txd_link);
 
     Ok(shims_dir)
+}
+
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
 }

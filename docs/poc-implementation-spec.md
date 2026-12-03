@@ -5,7 +5,7 @@ Self-contained specification for a ~420-line macOS + TypeScript/Vitest + Git Pro
 2. **Pre-edit spec-assertion injection** (`<10ms`) from a SQLite coverage graph so the agent sees existing invariants *before* writing code.
 3. **Atomic multi-file write + `~12ms` Biome format + `~30ms` warm `tsserver` semantic check** without triggering broken intermediate HMR reloads in the live checkout.
 4. **`~380ms` warm affected-only spec execution** via persistent programmatic Vitest + `~40ms` Postgres `TEMPLATE` DB isolation.
-5. **`~4ms` conditional Husky/`pre-push` bypass** via `GIT_CONFIG_PARAMETERS` gated strictly on a cryptographic `TreeSHA` SQLite receipt.
+5. **`~3ms` stage-scoped Husky/`pre-push` receipts** via `TXD_VERIFIED_STAGES` / `txd check-receipt <TreeSHA> --stage <name>` (never `core.hooksPath=/dev/null`, so `gitleaks`, branch protection, `squawk`, `test:db`, and AI review hooks always run).
 
 ---
 
@@ -13,12 +13,12 @@ Self-contained specification for a ~420-line macOS + TypeScript/Vitest + Git Pro
 
 - **Use `libc::clonefile`, NOT `/bin/cp -cR`:** On a 2,000-file `node_modules` tree, `clonefile(src, dst, 0)` clones the APFS directory B-tree in kernel space in **`~14ms`**, whereas `cp -cR` walks every inode in userspace (`~310ms+`, scaling to `2–4s` on 60,000 files).
 - **Never nest the CoW destination inside `repo_root`:** Calling `clonefile("/path/repo", "/path/repo/.git/info/sb1", 0)` fails immediately with `EINVAL (errno = 22)`. Store sandboxes in a sibling path on the same APFS `/System/Volumes/Data` volume: `~/.txd/sandboxes/<repo_hash>/<tx_id>`.
-- **Never touch `.git/index` during sandbox verification:** Pass `GIT_INDEX_FILE=<sandbox>/.git/tx_index` when computing `git write-tree` inside the sandbox so the user's real IDE and `.git/index.lock` are never touched.
-- **Keep repo footprint strictly inside `.git/info/txd/`:** Git natively ignores `.git/info/*` without modifying `.gitignore` or `package.json`.
+- **Never touch `.git/index` or assume `.git` is a directory:** Inside `git worktree` checkouts, `<repo>/.git` is a plain text file (`gitdir: ...`). Resolve `--show-toplevel`, `--git-dir`, and `--git-common-dir` via `git rev-parse`, and place `GIT_INDEX_FILE` in `~/.txd/slots/slot_<n>/txd_idx_<pid>` outside `.git`.
+- **Keep repo footprint strictly inside `<git-common-dir>/info/txd/`:** Git natively ignores `info/*` without modifying `.gitignore` or `package.json`.
 
 ---
 
-## 2. SQLite Schema (`.git/info/txd/index.sqlite`)
+## 2. SQLite Schema (`<git-common-dir>/info/txd/index.sqlite`)
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -34,12 +34,15 @@ CREATE TABLE IF NOT EXISTS spec_edges (
 );
 CREATE INDEX IF NOT EXISTS idx_spec_edges_src ON spec_edges(source_path);
 
--- Cryptographic verification receipts keyed by exact Git write-tree SHA + lockfile SHA
-CREATE TABLE IF NOT EXISTS receipts (
-    tree_sha        TEXT PRIMARY KEY,
+-- Stage-scoped verification receipts keyed by (tree_sha, lockfile_sha, stage)
+-- Stages: biome-check, eslint, typecheck, tests:affected, tests:all
+CREATE TABLE IF NOT EXISTS stage_receipts (
+    tree_sha        TEXT NOT NULL,
     lockfile_sha    TEXT NOT NULL,
+    stage           TEXT NOT NULL,
     specs_executed  INTEGER NOT NULL,
-    verified_at_ms  INTEGER NOT NULL
+    verified_at_ms  INTEGER NOT NULL,
+    PRIMARY KEY (tree_sha, lockfile_sha, stage)
 );
 ```
 
@@ -285,30 +288,27 @@ CREATE DATABASE txd_slot_1 TEMPLATE app_test_seed;
 
 ---
 
-## 5. Conditional Receipt-Gated `git` Shim (`~/.txd/shims/git`)
+## 5. Stage-Scoped `git` Shim (`<git-common-dir>/info/txd/shims/git`)
 
-Prepend `~/.txd/shims` to the agent shell `PATH`. If (and **only** if) the exact staged/working Git tree SHA already has a cryptographic pass receipt in `.git/info/txd/index.sqlite`, `commit` and `push` skip redundant Husky / `pre-push` re-runs in `4ms`:
+Prepend `<git-common-dir>/info/txd/shims` to the agent shell `PATH` (or call `txd check-receipt` directly from `.husky/*`). `txd` **never** sets `core.hooksPath=/dev/null`—instead it exports `TXD_TREE_SHA` and `TXD_VERIFIED_STAGES` so security, migration, DB, and AI review hooks always run while verified lint/typecheck/test stages skip duplicate execution:
 
-```zsh
-#!/bin/zsh
+```sh
+#!/bin/sh
 REAL_GIT="/usr/bin/git"
+TXD_BIN="/abs/path/to/txd"
 SUBCMD="$1"
 
-if [[ "$SUBCMD" == "commit" || "$SUBCMD" == "push" ]]; then
-  GIT_DIR=$("$REAL_GIT" rev-parse --git-dir 2>/dev/null)
-  DB="$GIT_DIR/info/txd/index.sqlite"
-
-  if [[ -f "$DB" ]]; then
-    if [[ "$SUBCMD" == "commit" ]]; then
-      TREE_SHA=$("$REAL_GIT" write-tree 2>/dev/null)
-    else
-      TREE_SHA=$("$REAL_GIT" rev-parse HEAD^{tree} 2>/dev/null)
-    fi
-
-    HIT=$(sqlite3 "$DB" "SELECT 1 FROM receipts WHERE tree_sha = '$TREE_SHA' LIMIT 1;" 2>/dev/null)
-    if [[ "$HIT" == "1" ]]; then
-      # Exact TreeSHA already passed warm LSP + affected specs: skip redundant hooks safely
-      export GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'"
+if [ "$SUBCMD" = "commit" ] || [ "$SUBCMD" = "push" ]; then
+  if [ "$SUBCMD" = "commit" ]; then
+    TREE_SHA=$("$REAL_GIT" write-tree 2>/dev/null || true)
+  else
+    TREE_SHA=$("$REAL_GIT" rev-parse HEAD^{tree} 2>/dev/null || true)
+  fi
+  if [ -n "$TREE_SHA" ]; then
+    STAGES=$("$TXD_BIN" verified-stages "$TREE_SHA" 2>/dev/null || true)
+    if [ -n "$STAGES" ]; then
+      export TXD_TREE_SHA="$TREE_SHA"
+      export TXD_VERIFIED_STAGES="$STAGES"
     fi
   fi
 fi

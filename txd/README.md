@@ -1,15 +1,16 @@
-# `txd` Crate Architecture
+# `txd` Crate Architecture (`v0.2.0`)
 
-See the root [`README.md`](../README.md) for "Why Use `txd`?", tool comparisons, benchmarks, and quickstart instructions.
+See the root [`README.md`](../README.md) for "Why Use `txd`?", monorepo & swarm benchmarks, stage-scoped Husky snippets, and MCP setup.
 
 ## Module Map (`src/`)
 
-- `main.rs` — CLI subcommands (`init`, `daemon`, `prepare`, `apply`, `mcp`, `bench`, `swarm`, `check-receipt`, `shutdown`).
-- `cow.rs` — Darwin `libc::clonefile(2)` ~14ms full-tree Copy-on-Write cloner and atomic `rename()` file promoter.
-- `daemon.rs` — Unix domain socket (`~/.txd/socks/<hash>.sock`) JSON-RPC server, Biome write-time formatter semaphore, structural guardrails, and transaction coordinator.
-- `warm_ts.rs` — Persistent `node_modules/typescript/lib/tsserver.js` daemon bridge evaluating unsaved buffer overrides across callers in RAM.
-- `warm_vitest.rs` — Bounded `flock(2)` CoW Slot Pool multiplexing concurrent agents onto persistent `vitest/node` workers with isolated SQLite DBs and ports.
-- `spec_index.rs` & `db.rs` — Sub-15ms TypeScript import/export/spec-assertion indexer, transitive reverse-import BFS cone, `TreeSHA` verification receipts, and live cross-agent Symbol SSI locks.
-- `git_tree.rs` — Lock-free `GIT_INDEX_FILE` `write-tree` hashing, `git commit-tree` + `update-ref` parallel branch writer, and conditional Husky-bypass `git` shim generator.
+- `main.rs` — CLI subcommands (`init`, `daemon`, `prepare`, `apply`, `mcp`, `bench`, `swarm`, `check-receipt`, `verified-stages`, `shutdown`) with automatic `cwd` worktree resolution.
+- `cow.rs` — Darwin `libc::clonefile(2)` Copy-on-Write directory/file cloner and `promote_mutations_atomic` (temp-file + `rename()` writes and atomic file removals).
+- `daemon.rs` — Unix domain socket (`~/.txd/socks/<hash>.sock`) JSON-RPC server with auto-spawned background daemon boot, exact-1-match hunk patcher + rename/delete resolver, `biome check --write` + scoped `eslint`, and transaction coordinator.
+- `invariants.rs` — Loads `.claude/invariants.yaml` / `.claude/invariants.json` to return `required_docs` and matching `INV-*` rules during `tx_prepare`, and enforces `pre_checks` regexes (`<0.2ms`) synchronously during `tx_apply`.
+- `warm_ts.rs` — Multi-`tsconfig` persistent `tsserver.js` bridge: pre-warms one seed file per workspace `tsconfig.json`, respects nearest `include`/`exclude` globs (`TsconfigScope`), sets `scriptKindName` (`TS`/`TSX`), shadows deleted files in RAM, and runs `react-router typegen` when routes change.
+- `warm_vitest.rs` — Bounded `flock(2)` CoW Slot Pool supporting both `RunnerBackend::Bun` (workspace `cwd` runs + parallel isolated subprocesses for `*.isolated.ts` with `NODE_ENV=test`, `GIT_*` stripped, and `PRELOAD` rules) and `RunnerBackend::Vitest` (`vitest/node` persistent socket workers).
+- `spec_index.rs` & `db.rs` — Monorepo TypeScript/TSX indexer resolving relative imports, `tsconfig.json` `paths` (`~/*`), workspace `package.json` `exports` (`@*/*`), `import()`, and `mock.module()`; dynamically reads `PRELOAD`/`AFFECTS` from `scripts/run-tests.ts`; stores stage-scoped `(tree_sha, lockfile_sha, stage)` receipts and live cross-agent Symbol SSI locks.
+- `git_tree.rs` — Worktree-safe `GitPaths::resolve` (`--show-toplevel`, `--git-dir`, `--git-common-dir`), lock-free temporary index `write-tree` + `--force-remove` hashing, `commit-tree` + `update-ref` branch writer, and `TXD_VERIFIED_STAGES` `git` shim installer (never `core.hooksPath=/dev/null`).
 - `mcp.rs` — Model Context Protocol (`2024-11-05`) JSON-RPC 2.0 stdio server (`tx_prepare`, `tx_apply`, `tx_lock_symbol`).
-- `bench.rs` & `swarm.rs` — Automated 5-scenario benchmark and 16-to-128 simultaneous agent stress harness.
+- `bench.rs` & `swarm.rs` — Automated 9-check benchmark (including hunk patches, renames, deleted-importer checks, `.git`-file worktrees, and safety-hook retention) and 16-to-128 simultaneous agent stress harness.

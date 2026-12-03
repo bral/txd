@@ -3,9 +3,7 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-/// Runs a JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio,
-/// exposing `tx_prepare`, `tx_apply`, and `tx_lock_symbol` to Claude Code, Codex, Cursor, or T3 Code.
-pub fn run_mcp_stdio(repo_root: &Path) -> Result<(), String> {
+pub fn run_mcp_stdio(worktree_root: &Path) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -24,7 +22,6 @@ pub fn run_mcp_stdio(repo_root: &Path) -> Result<(), String> {
         let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
-        // Ignore notifications (no id) such as notifications/initialized
         if id.is_none() {
             continue;
         }
@@ -37,7 +34,7 @@ pub fn run_mcp_stdio(repo_root: &Path) -> Result<(), String> {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "txd", "version": "0.1.0" }
+                    "serverInfo": { "name": "txd", "version": "0.2.0" }
                 }
             }),
             "tools/list" => json!({
@@ -47,7 +44,7 @@ pub fn run_mcp_stdio(repo_root: &Path) -> Result<(), String> {
                     "tools": [
                         {
                             "name": "tx_prepare",
-                            "description": "Call BEFORE editing files. Returns file source, transitive callers, active agent symbol locks, and all existing Vitest expect() spec assertions covering those files.",
+                            "description": "Call BEFORE editing files. Returns file source, transitive callers, active agent symbol locks, matching INV-* invariants + required docs from .claude/invariants.yaml, and affected test assertions.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -62,7 +59,7 @@ pub fn run_mcp_stdio(repo_root: &Path) -> Result<(), String> {
                         },
                         {
                             "name": "tx_apply",
-                            "description": "Atomically formats (Biome), checks types (warm tsserver), and runs ONLY affected specs in an isolated CoW workspace + DB slot. Promotes on pass and signs a Git TreeSHA receipt.",
+                            "description": "Atomically applies hunk patches, full writes, deletions, or renames inside an isolated CoW slot; enforces .claude/invariants.yaml pre_checks, biome check --write, scoped eslint, multi-tsconfig tsserver, and affected bun/vitest suites; promotes on pass and records stage-scoped TreeSHA receipts.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -71,15 +68,29 @@ pub fn run_mcp_stdio(repo_root: &Path) -> Result<(), String> {
                                         "items": {
                                             "type": "object",
                                             "properties": {
-                                                "path": { "type": "string" },
-                                                "content": { "type": "string" }
-                                            },
-                                            "required": ["path", "content"]
+                                                "path": { "type": "string", "description": "Target repo-relative path for content, patches, or delete" },
+                                                "content": { "type": "string", "description": "Full file replacement text" },
+                                                "patches": {
+                                                    "type": "array",
+                                                    "description": "Surgical hunk replacements ({ old, new }) to avoid sending whole files",
+                                                    "items": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "old": { "type": "string" },
+                                                            "new": { "type": "string" }
+                                                        },
+                                                        "required": ["old", "new"]
+                                                    }
+                                                },
+                                                "delete": { "type": "boolean", "description": "Set true to delete `path`" },
+                                                "from": { "type": "string", "description": "Source path when renaming/moving a file" },
+                                                "to": { "type": "string", "description": "Destination path when renaming/moving a file" }
+                                            }
                                         }
                                     },
                                     "branch": {
                                         "type": "string",
-                                        "description": "Optional branch name to commit directly via git commit-tree without touching live working directory"
+                                        "description": "Optional branch name to commit directly via git commit-tree without touching live worktree"
                                     },
                                     "message": { "type": "string" },
                                     "agent_id": { "type": "string" }
@@ -107,7 +118,7 @@ pub fn run_mcp_stdio(repo_root: &Path) -> Result<(), String> {
                 let params = msg.get("params").cloned().unwrap_or(json!({}));
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let result = dispatch_tool_call(repo_root, name, args);
+                let result = dispatch_tool_call(worktree_root, name, args);
                 match result {
                     Ok(text) => json!({
                         "jsonrpc": "2.0",
@@ -140,14 +151,14 @@ pub fn run_mcp_stdio(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn dispatch_tool_call(repo_root: &Path, name: &str, args: Value) -> Result<String, String> {
+fn dispatch_tool_call(worktree_root: &Path, name: &str, args: Value) -> Result<String, String> {
     match name {
         "tx_prepare" => {
             let paths: Vec<String> = serde_json::from_value(
                 args.get("paths").cloned().unwrap_or(json!([])),
             )
             .map_err(|e| e.to_string())?;
-            let val = send_request(repo_root, &DaemonRequest::Prepare { paths })?;
+            let val = send_request(worktree_root, &DaemonRequest::Prepare { paths })?;
             serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
         }
         "tx_apply" => {
@@ -165,7 +176,7 @@ fn dispatch_tool_call(repo_root: &Path, name: &str, args: Value) -> Result<Strin
                 .and_then(|v| v.as_str())
                 .map(String::from);
             let val = send_request(
-                repo_root,
+                worktree_root,
                 &DaemonRequest::Apply {
                     edits,
                     branch,
@@ -182,7 +193,7 @@ fn dispatch_tool_call(repo_root: &Path, name: &str, args: Value) -> Result<Strin
             let symbol = args["symbol"].as_str().unwrap_or("").to_string();
             let agent_id = args["agent_id"].as_str().unwrap_or("").to_string();
             let val = send_request(
-                repo_root,
+                worktree_root,
                 &DaemonRequest::LockSymbol {
                     path,
                     symbol,

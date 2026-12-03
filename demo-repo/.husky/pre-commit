@@ -1,5 +1,24 @@
 #!/bin/sh
 set -e
-biome check src tests
-./node_modules/.bin/tsc --noEmit
-./node_modules/.bin/vitest run --silent
+
+# Always-on pre-commit guard (NEVER bypassed by txd receipts, proving stage-scoped safety!)
+touch .git/txd_safety_hook_ran
+
+has_stage() {
+  case ",${TXD_VERIFIED_STAGES:-}," in
+    *,"$1",*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if ! has_stage "biome-check"; then
+  biome check src tests
+fi
+
+if ! has_stage "typecheck"; then
+  ./node_modules/.bin/tsc --noEmit
+fi
+
+if ! has_stage "tests:affected"; then
+  ./node_modules/.bin/vitest run --silent
+fi

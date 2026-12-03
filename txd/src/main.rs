@@ -3,15 +3,16 @@ mod cow;
 mod daemon;
 mod db;
 mod git_tree;
+mod invariants;
 mod mcp;
 mod spec_index;
 mod swarm;
 mod warm_ts;
 mod warm_vitest;
 
-use daemon::{DaemonRequest, FileEdit, db_path_for_repo, run_daemon, send_request};
+use daemon::{DaemonRequest, FileEdit, run_daemon, send_request};
 use db::StateDb;
-use git_tree::install_shims;
+use git_tree::{GitPaths, compute_lockfile_hash, install_shims};
 use spec_index::index_repository;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -32,37 +33,61 @@ fn try_main() -> Result<(), String> {
     }
 
     let subcmd = args[1].as_str();
-    let repo_root = parse_repo_flag(&args[2..])?;
+
+    match subcmd {
+        "bench" => {
+            let raw_repo = parse_raw_repo_dir(&args[2..])?;
+            let exe = env::current_exe().map_err(|e| e.to_string())?;
+            let report = bench::run_full_benchmark(&raw_repo, &exe)?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            return Ok(());
+        }
+        "swarm" => {
+            let raw_repo = parse_raw_repo_dir(&args[2..])?;
+            let exe = env::current_exe().map_err(|e| e.to_string())?;
+            let slots = parse_usize_flag(&args[2..], "--slots").unwrap_or(6);
+            let tiers = if let Some(n) = parse_usize_flag(&args[2..], "--agents") {
+                vec![n]
+            } else {
+                vec![16, 32, 64, 128]
+            };
+            let report = swarm::run_swarm_stress(&raw_repo, &exe, slots, &tiers)?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // All standard commands resolve worktree root + common `.git` dir automatically from `cwd` or `--repo`
+    let start_dir = parse_raw_repo_dir(&args[2..])?;
+    let git_paths = GitPaths::resolve(&start_dir)?;
 
     match subcmd {
         "init" => {
             let t0 = Instant::now();
-            let db = StateDb::open(&db_path_for_repo(&repo_root))?;
-            let (edges, specs) = index_repository(&repo_root, &db)?;
+            let db = StateDb::open(&git_paths.state_db_path())?;
+            let (edges, specs) = index_repository(&git_paths.worktree_root, &db)?;
             let exe = env::current_exe().map_err(|e| e.to_string())?;
-            let shims_dir = install_shims(&repo_root, &exe)?;
+            let shims_dir = install_shims(&git_paths, &exe)?;
             println!(
-                "✔ Attached invisibly in {:.1}ms ({edges} import edges, {specs} spec assertions indexed)",
+                "✔ Attached invisibly in {:.1}ms ({edges} import edges, {specs} spec blocks indexed)",
                 t0.elapsed().as_secs_f64() * 1000.0
             );
-            println!("  State DB : {}", db_path_for_repo(&repo_root).display());
+            println!("  Worktree : {}", git_paths.worktree_root.display());
+            println!("  State DB : {}", git_paths.state_db_path().display());
             println!("  PATH shim: export PATH=\"{}:$PATH\"", shims_dir.display());
-            println!(
-                "  MCP cmd  : {} mcp --repo {}",
-                exe.display(),
-                repo_root.display()
-            );
+            println!("  MCP cmd  : {} mcp", exe.display());
         }
         "daemon" => {
             let slots = parse_usize_flag(&args[2..], "--slots").unwrap_or(2);
-            run_daemon(&repo_root, slots)?;
+            run_daemon(&git_paths, slots)?;
         }
         "prepare" => {
             let paths = positional_args(&args[2..]);
             if paths.is_empty() {
                 return Err("usage: txd prepare <rel_path>... [--repo <dir>]".to_string());
             }
-            let resp = send_request(&repo_root, &DaemonRequest::Prepare { paths })?;
+            let resp = send_request(&git_paths.worktree_root, &DaemonRequest::Prepare { paths })?;
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
         }
         "apply" => {
@@ -74,7 +99,7 @@ fn try_main() -> Result<(), String> {
             let message = parse_str_flag(&args[2..], "--message");
             let agent_id = parse_str_flag(&args[2..], "--agent-id");
             let resp = send_request(
-                &repo_root,
+                &git_paths.worktree_root,
                 &DaemonRequest::Apply {
                     edits,
                     branch,
@@ -88,39 +113,39 @@ fn try_main() -> Result<(), String> {
             }
         }
         "shutdown" => {
-            let resp = send_request(&repo_root, &DaemonRequest::Shutdown)?;
+            let resp = send_request(&git_paths.worktree_root, &DaemonRequest::Shutdown)?;
             println!("{resp}");
         }
         "check-receipt" => {
             let pos = positional_args(&args[2..]);
             let sha = pos.first().ok_or("missing <tree_sha>")?;
-            let db_p = db_path_for_repo(&repo_root);
+            let stage = parse_str_flag(&args[2..], "--stage");
+            let db_p = git_paths.state_db_path();
             if !db_p.exists() {
                 std::process::exit(1);
             }
             let db = StateDb::open(&db_p)?;
-            if !db.has_receipt(sha)? {
+            let lock_sha = compute_lockfile_hash(&git_paths.worktree_root);
+            if !db.has_stage_receipt(sha, &lock_sha, stage.as_deref())? {
                 std::process::exit(1);
             }
         }
+        "verified-stages" => {
+            let pos = positional_args(&args[2..]);
+            let sha = pos.first().ok_or("missing <tree_sha>")?;
+            let db_p = git_paths.state_db_path();
+            if !db_p.exists() {
+                return Ok(());
+            }
+            let db = StateDb::open(&db_p)?;
+            let lock_sha = compute_lockfile_hash(&git_paths.worktree_root);
+            let stages = db.verified_stages(sha, &lock_sha)?;
+            if !stages.is_empty() {
+                println!("{}", stages.join(","));
+            }
+        }
         "mcp" => {
-            mcp::run_mcp_stdio(&repo_root)?;
-        }
-        "bench" => {
-            let exe = env::current_exe().map_err(|e| e.to_string())?;
-            let report = bench::run_full_benchmark(&repo_root, &exe)?;
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
-        }
-        "swarm" => {
-            let exe = env::current_exe().map_err(|e| e.to_string())?;
-            let slots = parse_usize_flag(&args[2..], "--slots").unwrap_or(6);
-            let tiers = if let Some(n) = parse_usize_flag(&args[2..], "--agents") {
-                vec![n]
-            } else {
-                vec![16, 32, 64, 128]
-            };
-            let report = swarm::run_swarm_stress(&repo_root, &exe, slots, &tiers)?;
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            mcp::run_mcp_stdio(&git_paths.worktree_root)?;
         }
         _ => {
             print_usage();
@@ -130,7 +155,7 @@ fn try_main() -> Result<(), String> {
     Ok(())
 }
 
-fn parse_repo_flag(args: &[String]) -> Result<PathBuf, String> {
+fn parse_raw_repo_dir(args: &[String]) -> Result<PathBuf, String> {
     if let Some(p) = parse_str_flag(args, "--repo") {
         Path::new(&p)
             .canonicalize()
@@ -171,14 +196,17 @@ fn positional_args(args: &[String]) -> Vec<String> {
 
 fn print_usage() {
     eprintln!(
-        "txd — Zero-Bounce Agentic Inner-Loop Daemon & CoW Slot Governor
+        "txd v0.2 — Zero-Bounce Agentic Transaction Engine & CoW Slot Governor
 Usage:
-  txd init     [--repo <dir>]
-  txd daemon   [--repo <dir>] [--slots <N>]
-  txd prepare  <path>... [--repo <dir>]
-  txd apply    --json '[{{ \"path\": \"...\", \"content\": \"...\" }}]' [--branch <name>] [--repo <dir>]
-  txd mcp      [--repo <dir>]
-  txd bench    [--repo <dir>]
-  txd shutdown [--repo <dir>]"
+  txd init            [--repo <dir>]
+  txd daemon          [--repo <dir>] [--slots <N>]
+  txd prepare         <path>... [--repo <dir>]
+  txd apply           --json '[...]' [--branch <name>] [--repo <dir>]
+  txd check-receipt   <tree_sha> [--stage <stage>] [--repo <dir>]
+  txd verified-stages <tree_sha> [--repo <dir>]
+  txd mcp             [--repo <dir>]   (auto-detects active git worktree from cwd)
+  txd bench           [--repo <dir>]
+  txd swarm           [--repo <dir>] [--agents <N>] [--slots <K>]
+  txd shutdown        [--repo <dir>]"
     );
 }
