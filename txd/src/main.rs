@@ -1,4 +1,5 @@
 mod bench;
+mod cli_dx;
 mod cow;
 mod daemon;
 mod db;
@@ -35,6 +36,10 @@ fn try_main() -> Result<(), String> {
     let subcmd = args[1].as_str();
 
     match subcmd {
+        "-h" | "--help" => {
+            print_usage();
+            return Ok(());
+        }
         "bench" => {
             let raw_repo = parse_raw_repo_dir(&args[2..])?;
             let exe = env::current_exe().map_err(|e| e.to_string())?;
@@ -53,6 +58,13 @@ fn try_main() -> Result<(), String> {
             };
             let report = swarm::run_swarm_stress(&raw_repo, &exe, slots, &tiers)?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            return Ok(());
+        }
+        "clean" if has_flag(&args[2..], "--all") => {
+            let maybe_gp = parse_raw_repo_dir(&args[2..])
+                .ok()
+                .and_then(|d| GitPaths::resolve(&d).ok());
+            cli_dx::run_clean(maybe_gp.as_ref(), true)?;
             return Ok(());
         }
         _ => {}
@@ -78,6 +90,38 @@ fn try_main() -> Result<(), String> {
             println!("  Shared DB: {}", git_paths.shared_db_path().display());
             println!("  PATH shim: export PATH=\"{}:$PATH\"", shims_dir.display());
             println!("  MCP cmd  : {} mcp", exe.display());
+
+            let init_opts = cli_dx::InitOptions {
+                mcp: has_flag(&args[2..], "--mcp"),
+                cursor: has_flag(&args[2..], "--cursor"),
+                claude: has_flag(&args[2..], "--claude"),
+                codex: has_flag(&args[2..], "--codex"),
+                hooks: has_flag(&args[2..], "--hooks"),
+                write: has_flag(&args[2..], "--write"),
+            };
+            cli_dx::run_init_extensions(&git_paths, &exe, &init_opts)?;
+        }
+        "doctor" => {
+            let report = cli_dx::run_doctor(&git_paths);
+            if has_flag(&args[2..], "--json") {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                cli_dx::print_doctor_human(&report);
+            }
+        }
+        "verify" => {
+            let ok = cli_dx::run_verify_cli(&git_paths, has_flag(&args[2..], "--json"))?;
+            if !ok {
+                std::process::exit(2);
+            }
+        }
+        "status" => {
+            let status = cli_dx::collect_status(&git_paths)?;
+            if has_flag(&args[2..], "--json") {
+                println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            } else {
+                cli_dx::print_status_human(&status);
+            }
         }
         "daemon" => {
             let slots = parse_usize_flag(&args[2..], "--slots").unwrap_or(2);
@@ -99,19 +143,36 @@ fn try_main() -> Result<(), String> {
             let branch = parse_str_flag(&args[2..], "--branch");
             let message = parse_str_flag(&args[2..], "--message");
             let agent_id = parse_str_flag(&args[2..], "--agent-id");
-            let resp = send_request(
-                &git_paths.worktree_root,
-                &DaemonRequest::Apply {
+            let dry_run = has_flag(&args[2..], "--dry-run");
+            let resp = if dry_run {
+                cli_dx::send_apply_dry_run(
+                    &git_paths.worktree_root,
                     edits,
                     branch,
                     message,
                     agent_id,
-                },
-            )?;
+                )?
+            } else {
+                send_request(
+                    &git_paths.worktree_root,
+                    &DaemonRequest::Apply {
+                        edits,
+                        branch,
+                        message,
+                        agent_id,
+                    },
+                )?
+            };
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             if resp.get("ok").and_then(|b| b.as_bool()) != Some(true) {
                 std::process::exit(2);
             }
+        }
+        "clean" => {
+            cli_dx::run_clean(Some(&git_paths), false)?;
+        }
+        "uninstall" => {
+            cli_dx::run_uninstall(&git_paths)?;
         }
         "shutdown" => {
             let resp = send_request(&git_paths.worktree_root, &DaemonRequest::Shutdown)?;
@@ -177,6 +238,10 @@ fn parse_str_flag(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
 fn parse_usize_flag(args: &[String], flag: &str) -> Option<usize> {
     parse_str_flag(args, flag).and_then(|s| s.parse().ok())
 }
@@ -197,17 +262,23 @@ fn positional_args(args: &[String]) -> Vec<String> {
 
 fn print_usage() {
     eprintln!(
-        "txd v0.2 — Zero-Bounce Agentic Transaction Engine & CoW Slot Governor
+        "txd v{} — Zero-Bounce Agentic Transaction Engine & CoW Slot Governor
 Usage:
-  txd init            [--repo <dir>]
+  txd init            [--mcp] [--cursor] [--claude] [--codex] [--hooks] [--write] [--repo <dir>]
+  txd doctor          [--json] [--repo <dir>]
+  txd verify          [--json] [--repo <dir>]
+  txd status          [--json] [--repo <dir>]
   txd daemon          [--repo <dir>] [--slots <N>]
   txd prepare         <path>... [--repo <dir>]
-  txd apply           --json '[...]' [--branch <name>] [--repo <dir>]
+  txd apply           --json '[...]' [--dry-run] [--branch <name>] [--message <msg>] [--agent-id <id>] [--repo <dir>]
   txd check-receipt   <tree_sha> [--stage <stage>] [--repo <dir>]
   txd verified-stages <tree_sha> [--repo <dir>]
+  txd clean           [--all] [--repo <dir>]
+  txd uninstall       [--repo <dir>]
   txd mcp             [--repo <dir>]   (auto-detects active git worktree from cwd)
   txd bench           [--repo <dir>]
   txd swarm           [--repo <dir>] [--agents <N>] [--slots <K>]
-  txd shutdown        [--repo <dir>]"
+  txd shutdown        [--repo <dir>]",
+        env!("CARGO_PKG_VERSION")
     );
 }
