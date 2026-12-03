@@ -1,0 +1,16 @@
+{
+  "name": "acme-billing-demo",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "lint": "biome check src tests",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify": "biome check src tests && tsc --noEmit && vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  }
+}

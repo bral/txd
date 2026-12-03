@@ -1,0 +1,15 @@
+title = "txd Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allowlist lockfile SHA integrity hashes and localhost non-secret DB slot examples"
+paths = [
+    '''\.gitleaks\.toml$''',
+    '''Cargo\.lock$''',
+    '''bun\.lock$''',
+]
+regexes = [
+    '''postgres://localhost:5432/txd_slot_''',
+]

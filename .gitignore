@@ -1,0 +1,4 @@
+/txd/target/
+/demo-repo/node_modules/
+/demo-repo/data/
+.DS_Store
