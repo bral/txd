@@ -1,4 +1,6 @@
+use crate::config::RepoConfig;
 use crate::db::{StateDb, is_test_file_path};
+use globset::{GlobBuilder, GlobMatcher};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6,6 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunnerKind {
+    Vitest,
+    Bun,
+    Jest,
+    Custom(String),
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkspaceTestMeta {
@@ -24,6 +34,273 @@ struct PathAliasRule {
     alias_prefix: String, // e.g. "~/" or "@sovereign-decks/card-core/"
     alias_exact: Option<String>,
     target_prefix: String, // repo-relative target prefix or file
+}
+
+/// Discovers workspace package directories from `package.json#workspaces` (array or
+/// `{"packages": [...]}`), `pnpm-workspace.yaml` `packages:` entries (including `!` exclusions),
+/// and fallback common monorepo directories (`apps/*`, `packages/*`, `server`, `services/*`, `libs/*`).
+pub fn discover_workspace_packages(repo_root: &Path) -> Vec<PathBuf> {
+    let mut raw_patterns: Vec<String> = Vec::new();
+
+    if let Ok(raw) = fs::read_to_string(repo_root.join("package.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(arr) = v.get("workspaces").and_then(|w| w.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        raw_patterns.push(s.to_string());
+                    }
+                }
+            } else if let Some(arr) = v
+                .get("workspaces")
+                .and_then(|w| w.get("packages"))
+                .and_then(|p| p.as_array())
+            {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        raw_patterns.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(raw) = fs::read_to_string(repo_root.join("pnpm-workspace.yaml")) {
+        if let Ok(v) = serde_yaml::from_str::<Value>(&raw) {
+            if let Some(arr) = v.get("packages").and_then(|p| p.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        raw_patterns.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut positive_shallow: Vec<GlobMatcher> = Vec::new();
+    let mut positive_recursive: Vec<GlobMatcher> = Vec::new();
+    let mut exclusions: Vec<GlobMatcher> = Vec::new();
+    let mut max_depth: usize = 2;
+
+    for raw in &raw_patterns {
+        let trimmed = raw.trim();
+        let (is_neg, body) = match trimmed.strip_prefix('!') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed),
+        };
+        let norm = body.trim_start_matches("./").trim_end_matches('/');
+        if norm.is_empty() {
+            continue;
+        }
+        if is_neg {
+            if let Ok(g) = GlobBuilder::new(norm).literal_separator(true).build() {
+                exclusions.push(g.compile_matcher());
+            }
+            if !norm.ends_with("/**") {
+                if let Ok(g) = GlobBuilder::new(&format!("{norm}/**"))
+                    .literal_separator(true)
+                    .build()
+                {
+                    exclusions.push(g.compile_matcher());
+                }
+            }
+            if let Some(prefix) = norm.strip_suffix("/**") {
+                if !prefix.is_empty() {
+                    if let Ok(g) = GlobBuilder::new(prefix).literal_separator(true).build() {
+                        exclusions.push(g.compile_matcher());
+                    }
+                }
+            }
+        } else {
+            let is_rec = norm.contains("**");
+            if is_rec {
+                max_depth = max_depth.max(5);
+            } else {
+                let segs = norm.split('/').count();
+                max_depth = max_depth.max(segs);
+            }
+            if let Ok(g) = GlobBuilder::new(norm).literal_separator(true).build() {
+                if is_rec {
+                    positive_recursive.push(g.compile_matcher());
+                } else {
+                    positive_shallow.push(g.compile_matcher());
+                }
+            }
+        }
+    }
+
+    let has_explicit = !positive_shallow.is_empty() || !positive_recursive.is_empty();
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
+
+    if has_explicit {
+        let mut dirs = Vec::new();
+        walk_candidate_dirs(repo_root, repo_root, 0, max_depth, &mut dirs);
+        for (rel_str, abs_path) in dirs {
+            if exclusions.iter().any(|g| g.is_match(&rel_str)) {
+                continue;
+            }
+            let matched = positive_shallow.iter().any(|g| g.is_match(&rel_str))
+                || (positive_recursive.iter().any(|g| g.is_match(&rel_str))
+                    && has_package_marker(&abs_path));
+            if matched {
+                found.insert(abs_path);
+            }
+        }
+    }
+
+    // Fallback common directories (still respecting explicit `!` exclusions).
+    for group in ["apps", "packages", "services", "libs"] {
+        let base = repo_root.join(group);
+        if let Ok(entries) = fs::read_dir(base) {
+            for e in entries.flatten() {
+                let path = e.path();
+                let name = e.file_name();
+                let name_s = name.to_string_lossy();
+                if name_s.starts_with('.') || !path.is_dir() {
+                    continue;
+                }
+                let rel_str = format!("{group}/{name_s}");
+                if exclusions.iter().any(|g| g.is_match(&rel_str)) {
+                    continue;
+                }
+                if !has_explicit || has_package_marker(&path) {
+                    found.insert(path);
+                }
+            }
+        }
+    }
+
+    let server_dir = repo_root.join("server");
+    if server_dir.is_dir()
+        && !exclusions.iter().any(|g| g.is_match("server"))
+        && (!has_explicit || has_package_marker(&server_dir))
+    {
+        found.insert(server_dir);
+    }
+
+    found.into_iter().collect()
+}
+
+fn has_package_marker(dir: &Path) -> bool {
+    dir.join("package.json").is_file()
+        || dir.join("tsconfig.json").is_file()
+        || dir.join("bunfig.toml").is_file()
+}
+
+fn walk_candidate_dirs(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    if depth >= max_depth {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with('.')
+            || name_s == "node_modules"
+            || name_s == "dist"
+            || name_s == "build"
+            || name_s == "target"
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                out.push((rel_str, path.clone()));
+            }
+            walk_candidate_dirs(root, &path, depth + 1, max_depth, out);
+        }
+    }
+}
+
+/// Detects the effective test runner from explicit `RepoConfig` settings first, then auto-detects
+/// Bun (`scripts/run-tests.ts`, `bunfig.toml`, `package.json`), Jest (`jest.config.*`, `package.json`),
+/// defaulting to Vitest.
+#[allow(dead_code)]
+pub fn detect_test_runner_kind(repo_root: &Path, cfg: &RepoConfig) -> RunnerKind {
+    match cfg.test.runner.trim().to_ascii_lowercase().as_str() {
+        "vitest" => return RunnerKind::Vitest,
+        "bun" => return RunnerKind::Bun,
+        "jest" => return RunnerKind::Jest,
+        "custom" => return RunnerKind::Custom(cfg.test.command.clone().unwrap_or_default()),
+        _ => {}
+    }
+
+    if let Some(cmd) = &cfg.test.command {
+        if !cmd.trim().is_empty() {
+            return RunnerKind::Custom(cmd.clone());
+        }
+    }
+
+    if detect_bun_runner(repo_root) {
+        return RunnerKind::Bun;
+    }
+    if detect_jest_runner(repo_root) {
+        return RunnerKind::Jest;
+    }
+    RunnerKind::Vitest
+}
+
+fn detect_jest_runner(repo_root: &Path) -> bool {
+    for cfg_name in [
+        "jest.config.js",
+        "jest.config.ts",
+        "jest.config.cjs",
+        "jest.config.mjs",
+        "jest.config.json",
+    ] {
+        if repo_root.join(cfg_name).is_file() {
+            return true;
+        }
+    }
+
+    let has_vitest_cfg = [
+        "vitest.config.ts",
+        "vitest.config.js",
+        "vitest.config.mts",
+        "vitest.config.mjs",
+        "vitest.config.cts",
+        "vitest.config.cjs",
+    ]
+    .iter()
+    .any(|name| repo_root.join(name).is_file());
+
+    if let Ok(raw) = fs::read_to_string(repo_root.join("package.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if v.get("jest").is_some_and(|j| j.is_object()) {
+                return true;
+            }
+            if let Some(test_script) = v["scripts"]["test"].as_str() {
+                if test_script
+                    .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                    .any(|tok| tok == "jest")
+                {
+                    return true;
+                }
+            }
+            if !has_vitest_cfg {
+                let has_jest_dep = ["devDependencies", "dependencies"]
+                    .iter()
+                    .any(|field| v[field].get("jest").is_some());
+                let has_vitest_dep = ["devDependencies", "dependencies"]
+                    .iter()
+                    .any(|field| v[field].get("vitest").is_some());
+                if has_jest_dep && !has_vitest_dep {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Discovers workspace metadata (including importing `PRELOAD`, `WASM_PRELOAD`, `AFFECTS`,
@@ -119,22 +396,15 @@ fn detect_bun_runner(repo_root: &Path) -> bool {
 
 fn discover_sub_bunfigs(repo_root: &Path) -> Vec<String> {
     let mut dirs = Vec::new();
-    for top in ["apps", "packages"] {
-        let base = repo_root.join(top);
-        if let Ok(entries) = fs::read_dir(base) {
-            for e in entries.flatten() {
-                if e.path().join("bunfig.toml").is_file() {
-                    if let Ok(rel) = e.path().strip_prefix(repo_root) {
-                        dirs.push(rel.to_string_lossy().replace('\\', "/"));
-                    }
-                }
+    for pkg_dir in discover_workspace_packages(repo_root) {
+        if pkg_dir.join("bunfig.toml").is_file() {
+            if let Ok(rel) = pkg_dir.strip_prefix(repo_root) {
+                dirs.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
     }
-    if repo_root.join("server/bunfig.toml").is_file() {
-        dirs.push("server".to_string());
-    }
     dirs.sort();
+    dirs.dedup();
     dirs
 }
 
@@ -142,21 +412,14 @@ fn infer_workspace_affects(repo_root: &Path) -> BTreeMap<String, Vec<String>> {
     let mut pkg_name_to_dir: BTreeMap<String, String> = BTreeMap::new();
     let mut pkg_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    let mut candidate_dirs = Vec::new();
-    for group in ["packages", "apps"] {
-        if let Ok(entries) = fs::read_dir(repo_root.join(group)) {
-            for e in entries.flatten() {
-                if e.path().is_dir() {
-                    if let Ok(rel) = e.path().strip_prefix(repo_root) {
-                        candidate_dirs.push(rel.to_string_lossy().replace('\\', "/"));
-                    }
-                }
-            }
-        }
-    }
-    if repo_root.join("server/package.json").is_file() {
-        candidate_dirs.push("server".to_string());
-    }
+    let candidate_dirs: Vec<String> = discover_workspace_packages(repo_root)
+        .into_iter()
+        .filter_map(|p| {
+            p.strip_prefix(repo_root)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
 
     for dir in &candidate_dirs {
         if let Ok(raw) = fs::read_to_string(repo_root.join(dir).join("package.json")) {
@@ -199,9 +462,17 @@ fn infer_workspace_affects(repo_root: &Path) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-/// Indexes all TypeScript/TSX source & test files (`*.spec.ts`, `*.test.ts`, `*.test.tsx`, `*.isolated.ts`),
-/// resolving relative paths, `tsconfig.json` `paths` aliases (`~/*`), workspace `package.json` `exports`
-/// (`@sovereign-decks/*`), dynamic `import()`, and `mock.module()`.
+fn compile_spec_regex() -> Regex {
+    Regex::new(
+        r#"(?m)(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bmock\.module\s*\(\s*|\b(?:vi|jest)\.(?:doM|m)ock\s*\(\s*|^\s*import\s+)['"]([^'"]+)['"]"#,
+    )
+    .unwrap()
+}
+
+/// Indexes all TypeScript/JavaScript source & test files (`*.{ts,tsx,js,jsx,mjs}`), resolving
+/// relative paths, `tsconfig.json` `paths` aliases (including `extends` chains), workspace
+/// `package.json` `exports`, dynamic `import()`, `require()`, `mock.module()`, `vi.mock()`, and
+/// `jest.mock()`.
 pub fn index_repository(repo_root: &Path, db: &StateDb) -> Result<(usize, usize), String> {
     db.clear_graph()?;
     let mut ts_files = Vec::new();
@@ -214,50 +485,116 @@ pub fn index_repository(repo_root: &Path, db: &StateDb) -> Result<(usize, usize)
 
     let alias_rules = load_tsconfig_aliases(repo_root);
     let pkg_exports = load_workspace_package_exports(repo_root);
-    let spec_re = Regex::new(
-        r#"(?m)(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bmock\.module\s*\(\s*|^\s*import\s+)['"]([^'"]+)['"]"#,
-    )
-    .unwrap();
+    let spec_re = compile_spec_regex();
 
     let mut edge_count = 0usize;
     let mut spec_count = 0usize;
 
     for rel in &ts_files {
-        let abs = repo_root.join(rel);
-        let content = match fs::read_to_string(&abs) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let (edges, specs) = index_single_file(
+            repo_root,
+            db,
+            &rel_str,
+            &file_set,
+            &alias_rules,
+            &pkg_exports,
+            &spec_re,
+        )?;
+        edge_count += edges;
+        spec_count += specs;
+    }
 
-        for cap in spec_re.captures_iter(&content) {
-            let spec = &cap[1];
-            if let Some(resolved) =
-                resolve_specifier(&rel_str, spec, &file_set, &alias_rules, &pkg_exports)
-            {
-                if resolved != rel_str {
-                    db.insert_import_edge(&rel_str, &resolved)?;
-                    edge_count += 1;
-                }
+    Ok((edge_count, spec_count))
+}
+
+/// Incrementally re-indexes a targeted set of modified/created files in the graph database.
+#[allow(dead_code)]
+pub fn update_files_in_graph(
+    repo_root: &Path,
+    db: &StateDb,
+    updated_rel_paths: &[String],
+) -> Result<(), String> {
+    if updated_rel_paths.is_empty() {
+        return Ok(());
+    }
+
+    let mut ts_files = Vec::new();
+    collect_ts_files(repo_root, repo_root, &mut ts_files).map_err(|e| e.to_string())?;
+    let file_set: BTreeSet<String> = ts_files
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+
+    let alias_rules = load_tsconfig_aliases(repo_root);
+    let pkg_exports = load_workspace_package_exports(repo_root);
+    let spec_re = compile_spec_regex();
+
+    for raw_rel in updated_rel_paths {
+        let rel_str = raw_rel.replace('\\', "/");
+        // shortcut: StateDb lacks per-file graph deletion (`clear_file_graph_entries`) until
+        // Wave 2 merges db.rs; Wave 2 should clear stale rows for `rel_str` before re-inserting.
+        if !is_indexable_code_file(&rel_str) {
+            continue;
+        }
+        let _ = index_single_file(
+            repo_root,
+            db,
+            &rel_str,
+            &file_set,
+            &alias_rules,
+            &pkg_exports,
+            &spec_re,
+        )?;
+    }
+    Ok(())
+}
+
+fn index_single_file(
+    repo_root: &Path,
+    db: &StateDb,
+    rel_str: &str,
+    file_set: &BTreeSet<String>,
+    alias_rules: &[PathAliasRule],
+    pkg_exports: &BTreeMap<String, (String, BTreeMap<String, String>)>,
+    spec_re: &Regex,
+) -> Result<(usize, usize), String> {
+    let abs = repo_root.join(rel_str);
+    let content = match fs::read_to_string(&abs) {
+        Ok(c) => c,
+        Err(_) => return Ok((0, 0)),
+    };
+
+    let mut edge_count = 0usize;
+    let mut spec_count = 0usize;
+
+    for cap in spec_re.captures_iter(&content) {
+        let spec = &cap[1];
+        if let Some(resolved) =
+            resolve_specifier(rel_str, spec, file_set, alias_rules, pkg_exports)
+        {
+            if resolved != rel_str {
+                db.insert_import_edge(rel_str, &resolved)?;
+                edge_count += 1;
             }
         }
+    }
 
-        if is_test_file_path(&rel_str) {
-            let blocks = extract_spec_blocks(&content);
-            if blocks.is_empty() {
-                // Ensure every test/isolated file is registered in `all_indexed_specs` even if helper-driven
-                db.insert_spec_assertion(&rel_str, "(suite)", &[])?;
-                spec_count += 1;
-            } else {
-                for (title, expects) in blocks {
-                    db.insert_spec_assertion(&rel_str, &title, &expects)?;
-                    spec_count += 1;
-                }
-            }
+    if is_spec_or_test_file(rel_str) {
+        let blocks = extract_spec_blocks(&content);
+        if blocks.is_empty() {
+            // Ensure every test/isolated file is registered in `all_indexed_specs` even if helper-driven
+            db.insert_spec_assertion(rel_str, "(suite)", &[])?;
+            spec_count += 1;
         } else {
-            for (sym, sig) in extract_exports(&content) {
-                db.insert_export(&rel_str, &sym, &sig)?;
+            for (title, expects) in blocks {
+                db.insert_spec_assertion(rel_str, &title, &expects)?;
+                spec_count += 1;
             }
+        }
+    } else {
+        for (sym, sig) in extract_exports(&content) {
+            db.insert_export(rel_str, &sym, &sig)?;
         }
     }
 
@@ -310,7 +647,7 @@ pub fn compute_impact_plan(
             }
         }
 
-        if file.ends_with(".ts") || file.ends_with(".tsx") {
+        if is_indexable_code_file(file) {
             code_seeds.push(file.clone());
         } else if let Some(pkg) = matched_pkg {
             if let Some(affected_pkgs) = meta.package_affects.get(&pkg) {
@@ -330,7 +667,15 @@ pub fn compute_impact_plan(
         });
     }
 
-    let (affected_sources, mut specs_vec) = db.transitive_dependents(&code_seeds)?;
+    let (raw_sources, mut specs_vec) = db.transitive_dependents(&code_seeds)?;
+    let mut affected_sources = Vec::new();
+    for s in raw_sources {
+        if is_spec_or_test_file(&s) {
+            specs_vec.push(s);
+        } else {
+            affected_sources.push(s);
+        }
+    }
     let mut spec_set: BTreeSet<String> = specs_vec.drain(..).collect();
 
     if !non_code_packages.is_empty() {
@@ -351,6 +696,24 @@ pub fn compute_impact_plan(
     })
 }
 
+fn is_indexable_code_file(path: &str) -> bool {
+    path.ends_with(".ts")
+        || path.ends_with(".tsx")
+        || path.ends_with(".js")
+        || path.ends_with(".jsx")
+        || path.ends_with(".mjs")
+}
+
+fn is_spec_or_test_file(path: &str) -> bool {
+    is_test_file_path(path)
+        || path.ends_with(".spec.js")
+        || path.ends_with(".spec.jsx")
+        || path.ends_with(".spec.mjs")
+        || path.ends_with(".test.js")
+        || path.ends_with(".test.jsx")
+        || path.ends_with(".test.mjs")
+}
+
 fn is_config_filename(path: &str) -> bool {
     let base = Path::new(path)
         .file_name()
@@ -358,7 +721,10 @@ fn is_config_filename(path: &str) -> bool {
         .unwrap_or_default();
     base == "package.json"
         || base == "bunfig.toml"
+        || base == "pnpm-workspace.yaml"
         || (base.starts_with("tsconfig") && base.ends_with(".json"))
+        || base.starts_with("vitest.config.")
+        || base.starts_with("jest.config.")
 }
 
 fn collect_ts_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -377,7 +743,7 @@ fn collect_ts_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io:
         let path = entry.path();
         if path.is_dir() {
             collect_ts_files(root, &path, out)?;
-        } else if name_s.ends_with(".ts") || name_s.ends_with(".tsx") {
+        } else if is_indexable_code_file(&name_s) {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_path_buf());
             }
@@ -386,27 +752,81 @@ fn collect_ts_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io:
     Ok(())
 }
 
-fn load_tsconfig_aliases(repo_root: &Path) -> Vec<PathAliasRule> {
-    let mut tsconfig_paths = vec![repo_root.join("tsconfig.json")];
-    for group in ["apps", "packages"] {
-        if let Ok(entries) = fs::read_dir(repo_root.join(group)) {
-            for e in entries.flatten() {
-                let p = e.path().join("tsconfig.json");
-                if p.is_file() {
-                    tsconfig_paths.push(p);
-                }
+/// Resolves relative `"extends"` target(s) in a `tsconfig.json` (string or array of strings).
+pub(crate) fn resolve_relative_tsconfig_extends(cfg_path: &Path, val: &Value) -> Vec<PathBuf> {
+    let Some(cfg_dir) = cfg_path.parent() else {
+        return Vec::new();
+    };
+    let mut raw_entries: Vec<&str> = Vec::new();
+    if let Some(s) = val.get("extends").and_then(|e| e.as_str()) {
+        raw_entries.push(s);
+    } else if let Some(arr) = val.get("extends").and_then(|e| e.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                raw_entries.push(s);
             }
         }
     }
-    if repo_root.join("server/tsconfig.json").is_file() {
-        tsconfig_paths.push(repo_root.join("server/tsconfig.json"));
+
+    let mut out = Vec::new();
+    for ext in raw_entries {
+        if !(ext.starts_with("./") || ext.starts_with("../")) {
+            continue;
+        }
+        let joined = normalize_path_preserve_root(&cfg_dir.join(ext));
+        if joined.is_file() {
+            out.push(joined);
+        } else if !ext.ends_with(".json") {
+            let with_json = normalize_path_preserve_root(&cfg_dir.join(format!("{ext}.json")));
+            if with_json.is_file() {
+                out.push(with_json);
+                continue;
+            }
+            let as_dir_cfg = joined.join("tsconfig.json");
+            if as_dir_cfg.is_file() {
+                out.push(as_dir_cfg);
+            }
+        } else if joined.is_dir() {
+            let as_dir_cfg = joined.join("tsconfig.json");
+            if as_dir_cfg.is_file() {
+                out.push(as_dir_cfg);
+            }
+        }
+    }
+    out
+}
+
+fn normalize_path_preserve_root(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(p) => out.push(p),
+        }
+    }
+    out
+}
+
+fn load_tsconfig_aliases(repo_root: &Path) -> Vec<PathAliasRule> {
+    let mut tsconfig_paths = Vec::new();
+    let root_cfg = repo_root.join("tsconfig.json");
+    if root_cfg.is_file() {
+        tsconfig_paths.push(root_cfg);
+    }
+    for pkg_dir in discover_workspace_packages(repo_root) {
+        let p = pkg_dir.join("tsconfig.json");
+        if p.is_file() && !tsconfig_paths.contains(&p) {
+            tsconfig_paths.push(p);
+        }
     }
 
     let mut rules = Vec::new();
     for cfg_path in tsconfig_paths {
-        if !cfg_path.is_file() {
-            continue;
-        }
         let cfg_dir = cfg_path.parent().unwrap_or(repo_root);
         let scope_rel = cfg_dir
             .strip_prefix(repo_root)
@@ -417,60 +837,108 @@ fn load_tsconfig_aliases(repo_root: &Path) -> Vec<PathAliasRule> {
             })
             .unwrap_or_default();
 
-        if let Ok(raw) = fs::read_to_string(&cfg_path) {
-            let clean = strip_jsonc(&raw);
-            if let Ok(val) = serde_json::from_str::<Value>(&clean) {
-                let base_url = val["compilerOptions"]["baseUrl"].as_str().unwrap_or(".");
-                let base_dir = cfg_dir.join(base_url);
-                if let Some(paths_obj) = val["compilerOptions"]["paths"].as_object() {
-                    for (alias_pat, targets_val) in paths_obj {
-                        let first_target = targets_val
-                            .as_array()
-                            .and_then(|a| a.first())
-                            .and_then(|v| v.as_str());
-                        if let Some(t_pat) = first_target {
-                            if let Some(alias_pref) = alias_pat.strip_suffix('*') {
-                                let t_pref = t_pat.trim_end_matches('*');
-                                let joined = normalize_rel_path(
-                                    &base_dir
-                                        .strip_prefix(repo_root)
-                                        .unwrap_or_else(|_| Path::new(""))
-                                        .join(t_pref),
-                                );
-                                let mut target_prefix = joined.to_string_lossy().replace('\\', "/");
-                                if t_pref.ends_with('/') && !target_prefix.ends_with('/') {
-                                    target_prefix.push('/');
-                                }
-                                rules.push(PathAliasRule {
-                                    scope_prefix: scope_rel.clone(),
-                                    alias_prefix: alias_pref.to_string(),
-                                    alias_exact: None,
-                                    target_prefix,
-                                });
-                            } else {
-                                let joined = normalize_rel_path(
-                                    &base_dir
-                                        .strip_prefix(repo_root)
-                                        .unwrap_or_else(|_| Path::new(""))
-                                        .join(t_pat),
-                                );
-                                rules.push(PathAliasRule {
-                                    scope_prefix: scope_rel.clone(),
-                                    alias_prefix: String::new(),
-                                    alias_exact: Some(alias_pat.clone()),
-                                    target_prefix: joined.to_string_lossy().replace('\\', "/"),
-                                });
-                            }
-                        }
+        let mut visited = BTreeSet::new();
+        let mut seen_aliases = BTreeSet::new();
+        collect_tsconfig_alias_chain(
+            repo_root,
+            &cfg_path,
+            &scope_rel,
+            0,
+            &mut visited,
+            &mut seen_aliases,
+            &mut rules,
+        );
+    }
+
+    // Prefer deeper workspace-specific scopes (e.g. `apps/web/`) before root aliases.
+    // `sort_by` is stable so child-over-parent and paths-array ordering are preserved.
+    rules.sort_by(|a, b| b.scope_prefix.len().cmp(&a.scope_prefix.len()));
+    rules
+}
+
+fn collect_tsconfig_alias_chain(
+    repo_root: &Path,
+    cfg_path: &Path,
+    scope_rel: &str,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+    seen_aliases: &mut BTreeSet<String>,
+    out_rules: &mut Vec<PathAliasRule>,
+) {
+    if depth > 8 || !cfg_path.is_file() {
+        return;
+    }
+    let key_path = normalize_path_preserve_root(cfg_path);
+    if !visited.insert(key_path) {
+        return;
+    }
+
+    let Ok(raw) = fs::read_to_string(cfg_path) else {
+        return;
+    };
+    let clean = strip_jsonc(&raw);
+    let Ok(val) = serde_json::from_str::<Value>(&clean) else {
+        return;
+    };
+
+    let cfg_dir = cfg_path.parent().unwrap_or(repo_root);
+    let base_url = val["compilerOptions"]["baseUrl"].as_str().unwrap_or(".");
+    let base_dir = normalize_path_preserve_root(&cfg_dir.join(base_url));
+    let base_rel = base_dir
+        .strip_prefix(repo_root)
+        .unwrap_or_else(|_| Path::new(""));
+
+    if let Some(paths_obj) = val["compilerOptions"]["paths"].as_object() {
+        for (alias_pat, targets_val) in paths_obj {
+            if !seen_aliases.insert(alias_pat.clone()) {
+                continue;
+            }
+            let Some(arr) = targets_val.as_array() else {
+                continue;
+            };
+            for target_item in arr {
+                let Some(t_pat) = target_item.as_str() else {
+                    continue;
+                };
+                if let Some(alias_pref) = alias_pat.strip_suffix('*') {
+                    let t_pref = t_pat.trim_end_matches('*');
+                    let joined = normalize_rel_path(&base_rel.join(t_pref));
+                    let mut target_prefix = joined.to_string_lossy().replace('\\', "/");
+                    if t_pref.ends_with('/') && !target_prefix.ends_with('/') {
+                        target_prefix.push('/');
                     }
+                    out_rules.push(PathAliasRule {
+                        scope_prefix: scope_rel.to_string(),
+                        alias_prefix: alias_pref.to_string(),
+                        alias_exact: None,
+                        target_prefix,
+                    });
+                } else {
+                    let joined = normalize_rel_path(&base_rel.join(t_pat));
+                    out_rules.push(PathAliasRule {
+                        scope_prefix: scope_rel.to_string(),
+                        alias_prefix: String::new(),
+                        alias_exact: Some(alias_pat.clone()),
+                        target_prefix: joined.to_string_lossy().replace('\\', "/"),
+                    });
                 }
             }
         }
     }
 
-    // Prefer deeper workspace-specific scopes (e.g. `apps/web/`) before root aliases
-    rules.sort_by(|a, b| b.scope_prefix.len().cmp(&a.scope_prefix.len()));
-    rules
+    // In TS 5.0+, when `extends` is an array, later entries take precedence over earlier ones.
+    let parents = resolve_relative_tsconfig_extends(cfg_path, &val);
+    for parent_cfg in parents.into_iter().rev() {
+        collect_tsconfig_alias_chain(
+            repo_root,
+            &parent_cfg,
+            scope_rel,
+            depth + 1,
+            visited,
+            seen_aliases,
+            out_rules,
+        );
+    }
 }
 
 /// Maps package name (e.g. `@sovereign-decks/card-core`) -> `(pkg_rel_dir, subpath_map)`
@@ -478,43 +946,67 @@ fn load_workspace_package_exports(
     repo_root: &Path,
 ) -> BTreeMap<String, (String, BTreeMap<String, String>)> {
     let mut out = BTreeMap::new();
-    for group in ["packages", "apps"] {
-        if let Ok(entries) = fs::read_dir(repo_root.join(group)) {
-            for e in entries.flatten() {
-                let manifest = e.path().join("package.json");
-                if !manifest.is_file() {
+    for pkg_path in discover_workspace_packages(repo_root) {
+        let manifest = pkg_path.join("package.json");
+        if !manifest.is_file() {
+            continue;
+        }
+        let pkg_dir = match pkg_path.strip_prefix(repo_root) {
+            Ok(r) => r.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+        if let Ok(raw) = fs::read_to_string(&manifest) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let Some(pkg_name) = v["name"].as_str() else {
                     continue;
-                }
-                let pkg_dir = match e.path().strip_prefix(repo_root) {
-                    Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                    Err(_) => continue,
                 };
-                if let Ok(raw) = fs::read_to_string(&manifest) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        let Some(pkg_name) = v["name"].as_str() else {
-                            continue;
-                        };
-                        let mut exports_map = BTreeMap::new();
-                        if let Some(exp_obj) = v["exports"].as_object() {
-                            for (sub_k, sub_v) in exp_obj {
-                                let target = sub_v
-                                    .as_str()
-                                    .or_else(|| sub_v.get("import").and_then(|i| i.as_str()))
-                                    .or_else(|| sub_v.get("default").and_then(|d| d.as_str()));
-                                if let Some(t) = target {
-                                    exports_map.insert(sub_k.clone(), t.to_string());
-                                }
-                            }
-                        } else if let Some(single) = v["exports"].as_str() {
-                            exports_map.insert(".".to_string(), single.to_string());
+                let mut exports_map = BTreeMap::new();
+                if let Some(exp_obj) = v["exports"].as_object() {
+                    for (sub_k, sub_v) in exp_obj {
+                        let target = sub_v
+                            .as_str()
+                            .or_else(|| sub_v.get("import").and_then(|i| i.as_str()))
+                            .or_else(|| sub_v.get("default").and_then(|d| d.as_str()));
+                        if let Some(t) = target {
+                            exports_map.insert(sub_k.clone(), t.to_string());
                         }
-                        out.insert(pkg_name.to_string(), (pkg_dir, exports_map));
                     }
+                } else if let Some(single) = v["exports"].as_str() {
+                    exports_map.insert(".".to_string(), single.to_string());
                 }
+                out.insert(pkg_name.to_string(), (pkg_dir, exports_map));
             }
         }
     }
     out
+}
+
+fn resolve_candidate_in_files(base: &str, files: &BTreeSet<String>) -> Option<String> {
+    let stem = base
+        .trim_end_matches(".mjs")
+        .trim_end_matches(".js")
+        .trim_end_matches(".jsx")
+        .trim_end_matches(".ts")
+        .trim_end_matches(".tsx");
+
+    for cand in [
+        base.to_string(),
+        format!("{stem}.ts"),
+        format!("{stem}.tsx"),
+        format!("{stem}.js"),
+        format!("{stem}.jsx"),
+        format!("{stem}.mjs"),
+        format!("{stem}/index.ts"),
+        format!("{stem}/index.tsx"),
+        format!("{stem}/index.js"),
+        format!("{stem}/index.jsx"),
+        format!("{stem}/index.mjs"),
+    ] {
+        if files.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 fn resolve_specifier(
@@ -524,77 +1016,68 @@ fn resolve_specifier(
     alias_rules: &[PathAliasRule],
     pkg_exports: &BTreeMap<String, (String, BTreeMap<String, String>)>,
 ) -> Option<String> {
-    let mut base_candidate: Option<String> = None;
-
     if specifier.starts_with("./") || specifier.starts_with("../") {
         let parent = Path::new(from_file).parent().unwrap_or_else(|| Path::new(""));
         let norm = normalize_rel_path(&parent.join(specifier));
-        base_candidate = Some(norm.to_string_lossy().replace('\\', "/"));
-    } else {
-        // 1. Check tsconfig.json `paths` aliases scoped to `from_file`
-        for rule in alias_rules {
-            if !rule.scope_prefix.is_empty() && !from_file.starts_with(&rule.scope_prefix) {
-                continue;
-            }
-            if let Some(exact) = &rule.alias_exact {
-                if specifier == exact {
-                    base_candidate = Some(rule.target_prefix.clone());
-                    break;
-                }
-            } else if let Some(rest) = specifier.strip_prefix(&rule.alias_prefix) {
-                base_candidate = Some(format!("{}{rest}", rule.target_prefix));
-                break;
-            }
-        }
+        let base = norm.to_string_lossy().replace('\\', "/");
+        return resolve_candidate_in_files(&base, files);
+    }
 
-        // 2. Check workspace `package.json` exports (e.g. `@sovereign-decks/ui/config`)
-        if base_candidate.is_none() {
-            for (pkg_name, (pkg_dir, exp_map)) in pkg_exports {
-                if specifier == pkg_name {
-                    let mapped = exp_map
-                        .get(".")
-                        .cloned()
-                        .unwrap_or_else(|| "src/index.ts".to_string());
-                    let joined = normalize_rel_path(&Path::new(pkg_dir).join(mapped));
-                    base_candidate = Some(joined.to_string_lossy().replace('\\', "/"));
-                    break;
-                } else if let Some(sub) = specifier.strip_prefix(&format!("{pkg_name}/")) {
-                    let key = format!("./{sub}");
-                    let mapped = exp_map
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or_else(|| format!("src/{sub}"));
-                    let joined = normalize_rel_path(&Path::new(pkg_dir).join(mapped));
-                    base_candidate = Some(joined.to_string_lossy().replace('\\', "/"));
-                    break;
-                }
+    // 1. Check tsconfig.json `paths` aliases scoped to `from_file`, trying every target entry.
+    for rule in alias_rules {
+        if !rule.scope_prefix.is_empty() && !from_file.starts_with(&rule.scope_prefix) {
+            continue;
+        }
+        let cand_base = if let Some(exact) = &rule.alias_exact {
+            if specifier == exact {
+                Some(rule.target_prefix.clone())
+            } else {
+                None
+            }
+        } else {
+            specifier
+                .strip_prefix(&rule.alias_prefix)
+                .map(|rest| format!("{}{rest}", rule.target_prefix))
+        };
+        if let Some(base) = cand_base {
+            if let Some(found) = resolve_candidate_in_files(&base, files) {
+                return Some(found);
             }
         }
     }
 
-    let base = base_candidate?;
-    let stem = base
-        .trim_end_matches(".js")
-        .trim_end_matches(".jsx")
-        .trim_end_matches(".ts")
-        .trim_end_matches(".tsx");
-
-    for cand in [
-        base.clone(),
-        format!("{stem}.ts"),
-        format!("{stem}.tsx"),
-        format!("{stem}/index.ts"),
-        format!("{stem}/index.tsx"),
-    ] {
-        if files.contains(&cand) {
-            return Some(cand);
+    // 2. Check workspace `package.json` exports (e.g. `@sovereign-decks/ui/config`)
+    for (pkg_name, (pkg_dir, exp_map)) in pkg_exports {
+        let cand_base = if specifier == pkg_name {
+            let mapped = exp_map
+                .get(".")
+                .cloned()
+                .unwrap_or_else(|| "src/index.ts".to_string());
+            let joined = normalize_rel_path(&Path::new(pkg_dir).join(mapped));
+            Some(joined.to_string_lossy().replace('\\', "/"))
+        } else if let Some(sub) = specifier.strip_prefix(&format!("{pkg_name}/")) {
+            let key = format!("./{sub}");
+            let mapped = exp_map
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| format!("src/{sub}"));
+            let joined = normalize_rel_path(&Path::new(pkg_dir).join(mapped));
+            Some(joined.to_string_lossy().replace('\\', "/"))
+        } else {
+            None
+        };
+        if let Some(base) = cand_base {
+            if let Some(found) = resolve_candidate_in_files(&base, files) {
+                return Some(found);
+            }
         }
     }
+
     None
 }
 
-fn strip_jsonc(raw: &str) -> String {
-    // Strip // line comments (outside quotes) and trailing commas before } or ]
+pub(crate) fn strip_jsonc(raw: &str) -> String {
+    // Strip // and /* */ comments (outside quotes) and trailing commas before } or ]
     let mut out = String::with_capacity(raw.len());
     let mut in_str = false;
     let mut esc = false;
@@ -735,4 +1218,261 @@ fn parse_it_title(line: &str) -> Option<String> {
     let inner = &rest[1..];
     let end = inner.find(quote)?;
     Some(inner[..end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git_tree::GitPaths;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_temp_repo(tag: &str) -> (PathBuf, GitPaths) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "txd_spec_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let git_dir = root.join("git");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(git_dir.join("info/txd")).unwrap();
+        let gp = GitPaths {
+            worktree_root: repo,
+            git_dir: git_dir.clone(),
+            common_dir: git_dir,
+        };
+        (root, gp)
+    }
+
+    #[test]
+    fn discovers_pnpm_workspace_with_exclusions_and_package_json_workspaces() {
+        let (root, gp) = make_temp_repo("pnpm_ws");
+        let repo = &gp.worktree_root;
+
+        fs::write(
+            repo.join("pnpm-workspace.yaml"),
+            "packages:\n  - 'apps/*'\n  - 'packages/*'\n  - 'custom/*'\n  - '!packages/ignored'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join("apps/web")).unwrap();
+        fs::create_dir_all(repo.join("packages/core")).unwrap();
+        fs::create_dir_all(repo.join("packages/ignored")).unwrap();
+        fs::create_dir_all(repo.join("custom/sdk")).unwrap();
+
+        let pkgs: Vec<String> = discover_workspace_packages(repo)
+            .into_iter()
+            .map(|p| {
+                p.strip_prefix(repo)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(pkgs, vec!["apps/web", "custom/sdk", "packages/core"]);
+
+        // Also verify package.json#workspaces object form (`{"packages": [...]}`)
+        fs::remove_file(repo.join("pnpm-workspace.yaml")).unwrap();
+        fs::write(
+            repo.join("package.json"),
+            r#"{"workspaces": {"packages": ["custom/*", "services/*", "!services/old"]}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join("services/api")).unwrap();
+        fs::create_dir_all(repo.join("services/old")).unwrap();
+
+        let pkgs2: Vec<String> = discover_workspace_packages(repo)
+            .into_iter()
+            .map(|p| {
+                p.strip_prefix(repo)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(pkgs2.contains(&"custom/sdk".to_string()));
+        assert!(pkgs2.contains(&"services/api".to_string()));
+        assert!(!pkgs2.contains(&"services/old".to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_tsconfig_extends_multi_target_paths_and_vi_jest_mocks_and_js_tests() {
+        let (root, gp) = make_temp_repo("tsconfig_mocks");
+        let repo = &gp.worktree_root;
+
+        fs::write(
+            repo.join("package.json"),
+            r#"{"workspaces": ["apps/*", "packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tsconfig.base.json"),
+            r#"{
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {
+                        "@shared/*": ["packages/primary/*", "packages/fallback/*"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join("apps/web/src")).unwrap();
+        fs::create_dir_all(repo.join("packages/fallback")).unwrap();
+        fs::write(
+            repo.join("apps/web/tsconfig.json"),
+            r#"{
+                "extends": "../../tsconfig.base.json",
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {
+                        "~/*": ["./src/*"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            repo.join("packages/fallback/auth.ts"),
+            "export function verifyToken() { return true; }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("apps/web/src/helper.mjs"),
+            "export const flag = true;\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("apps/web/src/auth.test.ts"),
+            r#"
+vi.mock("@shared/auth", () => ({ verifyToken: () => false }));
+it("checks token", () => {
+    expect(true).toBe(true);
+});
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("apps/web/src/helper.test.js"),
+            r#"
+jest.mock('./helper.mjs');
+test("checks helper", () => {
+    expect(1).toBe(1);
+});
+"#,
+        )
+        .unwrap();
+
+        let db = StateDb::open(&gp).unwrap();
+        let (edges, specs) = index_repository(repo, &db).unwrap();
+        assert_eq!(edges, 2);
+        assert_eq!(specs, 2);
+
+        let meta = discover_workspace_meta(repo);
+        let plan_ts = compute_impact_plan(
+            &db,
+            &meta,
+            &["packages/fallback/auth.ts".to_string()],
+        )
+        .unwrap();
+        assert!(!plan_ts.run_all_suites);
+        assert_eq!(plan_ts.affected_specs, vec!["apps/web/src/auth.test.ts"]);
+
+        let plan_js = compute_impact_plan(
+            &db,
+            &meta,
+            &["apps/web/src/helper.mjs".to_string()],
+        )
+        .unwrap();
+        assert!(!plan_js.run_all_suites);
+        assert_eq!(plan_js.affected_specs, vec!["apps/web/src/helper.test.js"]);
+
+        // Test incremental `update_files_in_graph` picks up newly added spec file
+        fs::write(
+            repo.join("apps/web/src/extra.spec.mjs"),
+            "import './helper.mjs';\nit('extra', () => { expect(1).toBe(1); });\n",
+        )
+        .unwrap();
+        update_files_in_graph(repo, &db, &["apps/web/src/extra.spec.mjs".to_string()]).unwrap();
+        let plan_js2 = compute_impact_plan(
+            &db,
+            &meta,
+            &["apps/web/src/helper.mjs".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            plan_js2.affected_specs,
+            vec![
+                "apps/web/src/extra.spec.mjs",
+                "apps/web/src/helper.test.js"
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tsconfig_extends_cycle_guard_terminates() {
+        let (root, gp) = make_temp_repo("cycle");
+        let repo = &gp.worktree_root;
+        fs::write(
+            repo.join("tsconfig.json"),
+            r#"{"extends": "./tsconfig.a.json", "compilerOptions": {"paths": {"@a/*": ["src/*"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tsconfig.a.json"),
+            r#"{"extends": "./tsconfig.json", "compilerOptions": {"paths": {"@b/*": ["lib/*"]}}}"#,
+        )
+        .unwrap();
+
+        let rules = load_tsconfig_aliases(repo);
+        assert_eq!(rules.len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_runner_kind_with_config_override_and_auto_detection() {
+        let (root, gp) = make_temp_repo("runner_detect");
+        let repo = &gp.worktree_root;
+        let default_cfg = RepoConfig::default();
+
+        // Empty repo defaults to Vitest
+        assert_eq!(detect_test_runner_kind(repo, &default_cfg), RunnerKind::Vitest);
+
+        // Jest config triggers Jest
+        fs::write(repo.join("jest.config.ts"), "export default {};\n").unwrap();
+        assert_eq!(detect_test_runner_kind(repo, &default_cfg), RunnerKind::Jest);
+
+        // bunfig.toml takes precedence over Jest in auto mode
+        fs::write(repo.join("bunfig.toml"), "[test]\n").unwrap();
+        assert_eq!(detect_test_runner_kind(repo, &default_cfg), RunnerKind::Bun);
+
+        // Explicit RepoConfig overrides auto-detection
+        let mut cfg = RepoConfig::default();
+        cfg.test.runner = "jest".to_string();
+        assert_eq!(detect_test_runner_kind(repo, &cfg), RunnerKind::Jest);
+
+        cfg.test.runner = "custom".to_string();
+        cfg.test.command = Some("npm run test:unit -- {specs}".to_string());
+        assert_eq!(
+            detect_test_runner_kind(repo, &cfg),
+            RunnerKind::Custom("npm run test:unit -- {specs}".to_string())
+        );
+
+        // Auto runner with explicit command also selects Custom
+        cfg.test.runner = "auto".to_string();
+        assert_eq!(
+            detect_test_runner_kind(repo, &cfg),
+            RunnerKind::Custom("npm run test:unit -- {specs}".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

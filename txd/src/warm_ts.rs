@@ -1,6 +1,10 @@
+use crate::config::CodegenRule;
+use crate::spec_index::{
+    discover_workspace_packages, resolve_relative_tsconfig_extends, strip_jsonc,
+};
 use globset::{Glob, GlobMatcher};
-use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +26,20 @@ pub struct WarmTsServer {
 }
 
 impl WarmTsServer {
+    /// Spawns a warm `tsserver` when TypeScript is installed in the repository, returning `None`
+    /// cleanly on JS-only repositories without TypeScript.
+    #[allow(dead_code)]
+    pub fn try_spawn_and_warm(repo_root: &Path) -> Option<Self> {
+        find_tsserver_js(repo_root)?;
+        match Self::spawn_and_warm(repo_root) {
+            Ok(srv) => Some(srv),
+            Err(err) => {
+                eprintln!("txd: warm tsserver disabled: {err}");
+                None
+            }
+        }
+    }
+
     pub fn spawn_and_warm(repo_root: &Path) -> Result<Self, String> {
         let tsserver = find_tsserver_js(repo_root)
             .ok_or_else(|| format!("tsserver.js not found under {}", repo_root.display()))?;
@@ -77,8 +95,34 @@ impl WarmTsServer {
     /// modified files and their affected callers (`extra_check_rel_paths`), setting `scriptKindName`
     /// accurately (`.tsx` -> `"TSX"`, `.ts` -> `"TS"`).
     /// Deleted files are shadowed in memory as empty non-modules so any remaining importer fails
-    /// immediately with TS2306/TS2305 before touching disk!
+    /// immediately with TS2306/TS2305 before touching disk.
+    /// Automatically respawns `tsserver` once if the worker exits or breaks mid-request.
     pub fn check_in_memory(
+        &mut self,
+        written_overrides: &[(PathBuf, String)],
+        deleted_rel_paths: &[PathBuf],
+        extra_check_rel_paths: &[String],
+    ) -> Result<Vec<String>, String> {
+        match self.check_in_memory_once(
+            written_overrides,
+            deleted_rel_paths,
+            extra_check_rel_paths,
+        ) {
+            Ok(diags) => Ok(diags),
+            Err(err) if is_tsserver_transport_error(&err) => {
+                eprintln!("txd: warm tsserver transport failure ({err}); respawning once");
+                *self = Self::spawn_and_warm(&self.repo_root)?;
+                self.check_in_memory_once(
+                    written_overrides,
+                    deleted_rel_paths,
+                    extra_check_rel_paths,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn check_in_memory_once(
         &mut self,
         written_overrides: &[(PathBuf, String)],
         deleted_rel_paths: &[PathBuf],
@@ -86,7 +130,7 @@ impl WarmTsServer {
     ) -> Result<Vec<String>, String> {
         let mut closed_before = Vec::new();
         let mut open_files = Vec::new();
-        let mut overridden_set = std::collections::BTreeSet::new();
+        let mut overridden_set = BTreeSet::new();
 
         for (rel, content) in written_overrides {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
@@ -249,6 +293,13 @@ impl WarmTsServer {
     }
 }
 
+fn is_tsserver_transport_error(err: &str) -> bool {
+    err.contains("tsserver exited unexpectedly")
+        || err.contains("tsserver write error")
+        || err.contains("tsserver flush error")
+        || err.contains("tsserver read error")
+}
+
 impl Drop for WarmTsServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -277,28 +328,23 @@ impl WarmTsServer {
     }
 }
 
-fn load_tsconfig_scopes(repo_root: &Path) -> Vec<TsconfigScope> {
-    let mut cfg_paths = vec![repo_root.join("tsconfig.json")];
-    for group in ["apps", "packages"] {
-        if let Ok(entries) = fs::read_dir(repo_root.join(group)) {
-            for e in entries.flatten() {
-                let p = e.path().join("tsconfig.json");
-                if p.is_file() {
-                    cfg_paths.push(p);
-                }
-            }
+fn tsconfig_dirs_for_repo(repo_root: &Path) -> Vec<PathBuf> {
+    let mut cfg_dirs = Vec::new();
+    if repo_root.join("tsconfig.json").is_file() {
+        cfg_dirs.push(repo_root.to_path_buf());
+    }
+    for pkg in discover_workspace_packages(repo_root) {
+        if pkg.join("tsconfig.json").is_file() && !cfg_dirs.contains(&pkg) {
+            cfg_dirs.push(pkg);
         }
     }
-    if repo_root.join("server/tsconfig.json").is_file() {
-        cfg_paths.push(repo_root.join("server/tsconfig.json"));
-    }
+    cfg_dirs
+}
 
+fn load_tsconfig_scopes(repo_root: &Path) -> Vec<TsconfigScope> {
     let mut scopes = Vec::new();
-    for cfg in cfg_paths {
-        if !cfg.is_file() {
-            continue;
-        }
-        let dir = cfg.parent().unwrap_or(repo_root);
+    for dir in tsconfig_dirs_for_repo(repo_root) {
+        let cfg = dir.join("tsconfig.json");
         let rel_dir_prefix = dir
             .strip_prefix(repo_root)
             .ok()
@@ -308,21 +354,57 @@ fn load_tsconfig_scopes(repo_root: &Path) -> Vec<TsconfigScope> {
             })
             .unwrap_or_default();
 
-        if let Ok(raw) = fs::read_to_string(&cfg) {
-            let clean = strip_jsonc_simple(&raw);
-            if let Ok(val) = serde_json::from_str::<Value>(&clean) {
-                let includes = compile_tsconfig_globs(val.get("include"));
-                let excludes = compile_tsconfig_globs(val.get("exclude"));
-                scopes.push(TsconfigScope {
-                    rel_dir_prefix,
-                    includes,
-                    excludes,
-                });
-            }
-        }
+        let mut visited = BTreeSet::new();
+        let (inc_val, exc_val) = resolve_tsconfig_include_exclude(&cfg, 0, &mut visited);
+        scopes.push(TsconfigScope {
+            rel_dir_prefix,
+            includes: compile_tsconfig_globs(inc_val.as_ref()),
+            excludes: compile_tsconfig_globs(exc_val.as_ref()),
+        });
     }
     scopes.sort_by(|a, b| b.rel_dir_prefix.len().cmp(&a.rel_dir_prefix.len()));
     scopes
+}
+
+fn resolve_tsconfig_include_exclude(
+    cfg_path: &Path,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+) -> (Option<Value>, Option<Value>) {
+    if depth > 8 || !cfg_path.is_file() || !visited.insert(cfg_path.to_path_buf()) {
+        return (None, None);
+    }
+    let Ok(raw) = fs::read_to_string(cfg_path) else {
+        return (None, None);
+    };
+    let clean = strip_jsonc(&raw);
+    let Ok(val) = serde_json::from_str::<Value>(&clean) else {
+        return (None, None);
+    };
+
+    let mut include = val.get("include").cloned();
+    let mut exclude = val.get("exclude").cloned();
+
+    if include.is_none() || exclude.is_none() {
+        for parent_cfg in resolve_relative_tsconfig_extends(cfg_path, &val)
+            .into_iter()
+            .rev()
+        {
+            let (p_inc, p_exc) =
+                resolve_tsconfig_include_exclude(&parent_cfg, depth + 1, visited);
+            if include.is_none() {
+                include = p_inc;
+            }
+            if exclude.is_none() {
+                exclude = p_exc;
+            }
+            if include.is_some() && exclude.is_some() {
+                break;
+            }
+        }
+    }
+
+    (include, exclude)
 }
 
 fn compile_tsconfig_globs(val: Option<&Value>) -> Vec<GlobMatcher> {
@@ -330,7 +412,9 @@ fn compile_tsconfig_globs(val: Option<&Value>) -> Vec<GlobMatcher> {
     if let Some(arr) = val.and_then(|v| v.as_array()) {
         for item in arr {
             if let Some(s) = item.as_str() {
-                let norm = s.trim_start_matches("./");
+                let norm = s
+                    .trim_start_matches("${configDir}/")
+                    .trim_start_matches("./");
                 if let Ok(g) = Glob::new(norm) {
                     out.push(g.compile_matcher());
                 }
@@ -343,49 +427,6 @@ fn compile_tsconfig_globs(val: Option<&Value>) -> Vec<GlobMatcher> {
         }
     }
     out
-}
-
-fn strip_jsonc_simple(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_str = false;
-    let mut esc = false;
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if in_str {
-            out.push(c);
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-            i += 1;
-        } else if c == '"' {
-            in_str = true;
-            out.push(c);
-            i += 1;
-        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-        } else {
-            out.push(c);
-            i += 1;
-        }
-    }
-    Regex::new(r",(\s*[}\]])")
-        .unwrap()
-        .replace_all(&out, "$1")
-        .into_owned()
 }
 
 pub fn script_kind_for_path(path: &Path) -> &'static str {
@@ -402,38 +443,59 @@ fn find_tsserver_js(repo_root: &Path) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
-    // In a git worktree whose node_modules might live in parent or workspace package:
-    for group in ["apps/web", "server"] {
-        let p = repo_root
-            .join(group)
-            .join("node_modules/typescript/lib/tsserver.js");
+
+    for pkg in discover_workspace_packages(repo_root) {
+        let p = pkg.join("node_modules/typescript/lib/tsserver.js");
         if p.is_file() {
             return Some(p);
         }
     }
-    None
-}
 
-fn discover_seed_files_per_tsconfig(repo_root: &Path) -> Vec<PathBuf> {
-    let mut cfg_dirs = Vec::new();
-    if repo_root.join("tsconfig.json").is_file() {
-        cfg_dirs.push(repo_root.to_path_buf());
+    let pnpm_dir = repo_root.join("node_modules/.pnpm");
+    if let Ok(entries) = fs::read_dir(&pnpm_dir) {
+        let mut pnpm_candidates: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                if name.to_string_lossy().starts_with("typescript@") {
+                    let cand = e.path().join("node_modules/typescript/lib/tsserver.js");
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+                None
+            })
+            .collect();
+        pnpm_candidates.sort();
+        if let Some(found) = pnpm_candidates.into_iter().next() {
+            return Some(found);
+        }
     }
-    for group in ["apps", "packages"] {
-        if let Ok(entries) = fs::read_dir(repo_root.join(group)) {
-            for e in entries.flatten() {
-                if e.path().join("tsconfig.json").is_file() {
-                    cfg_dirs.push(e.path());
+
+    if let Ok(out) = Command::new("node")
+        .current_dir(repo_root)
+        .args(["-e", "console.log(require.resolve('typescript/lib/tsserver.js'))"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !resolved.is_empty() {
+                let cand = PathBuf::from(resolved);
+                if cand.is_file() {
+                    return Some(cand);
                 }
             }
         }
     }
-    if repo_root.join("server/tsconfig.json").is_file() {
-        cfg_dirs.push(repo_root.join("server"));
-    }
 
+    None
+}
+
+fn discover_seed_files_per_tsconfig(repo_root: &Path) -> Vec<PathBuf> {
     let mut seeds = Vec::new();
-    for dir in cfg_dirs {
+    for dir in tsconfig_dirs_for_repo(repo_root) {
         if let Some(seed) = walk_for_first_ts(&dir, repo_root) {
             if !seeds.contains(&seed) {
                 seeds.push(seed);
@@ -516,12 +578,10 @@ pub fn maybe_run_route_typegen(
 
     let mut cmd = Command::new(rr_bin);
     cmd.arg("typegen").current_dir(&web_dir);
-    for (k, _) in std::env::vars() {
-        if k.starts_with("GIT_") {
-            cmd.env_remove(k);
-        }
-    }
-    let out = cmd.output().map_err(|e| format!("react-router typegen: {e}"))?;
+    strip_git_env(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("react-router typegen: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "react-router typegen failed: {}",
@@ -537,17 +597,410 @@ pub fn maybe_run_route_typegen(
     Ok(generated)
 }
 
+/// Executes matching user-configured `CodegenRule` commands and built-in Next.js `next typegen`
+/// (when `next.config.*` exists, `tsconfig.json` references `.next/types`, and
+/// `app/**/{page,layout,route}.{ts,tsx}` changed), returning generated `.ts`/`.tsx` files.
+#[allow(dead_code)]
+pub fn run_configured_codegen(
+    workspace_dir: &Path,
+    touched_rel_paths: &[PathBuf],
+    rules: &[CodegenRule],
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let touched_norm: Vec<String> = touched_rel_paths
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+
+    let mut generated_map: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    for rule in rules {
+        if rule.command.is_empty() || rule.trigger_globs.is_empty() {
+            continue;
+        }
+        let matchers: Vec<GlobMatcher> = rule
+            .trigger_globs
+            .iter()
+            .filter_map(|g| {
+                let norm = g.trim_start_matches("./");
+                match Glob::new(norm) {
+                    Ok(compiled) => Some(compiled.compile_matcher()),
+                    Err(err) => {
+                        eprintln!("txd: ignoring invalid codegen trigger glob {g:?}: {err}");
+                        None
+                    }
+                }
+            })
+            .collect();
+
+        if !touched_norm
+            .iter()
+            .any(|p| matchers.iter().any(|m| m.is_match(p)))
+        {
+            continue;
+        }
+
+        let run_cwd = match &rule.cwd {
+            Some(sub) if !sub.trim().is_empty() => workspace_dir.join(sub),
+            _ => workspace_dir.to_path_buf(),
+        };
+        if !run_cwd.is_dir() {
+            return Err(format!("codegen cwd does not exist: {}", run_cwd.display()));
+        }
+
+        let mut cmd = Command::new(&rule.command[0]);
+        cmd.args(&rule.command[1..])
+            .current_dir(&run_cwd)
+            .stdin(Stdio::null());
+        strip_git_env(&mut cmd);
+        prepend_node_bin_path(&mut cmd, &run_cwd, workspace_dir);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("codegen command {:?} failed to spawn: {e}", rule.command))?;
+        if !out.status.success() {
+            return Err(format!(
+                "codegen command {:?} failed: {}",
+                rule.command,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        if let Some(out_dir) = &rule.output_dir {
+            if !out_dir.trim().is_empty() {
+                let candidate = if Path::new(out_dir).is_absolute() {
+                    PathBuf::from(out_dir)
+                } else {
+                    let in_cwd = run_cwd.join(out_dir);
+                    if in_cwd.is_dir() {
+                        in_cwd
+                    } else {
+                        workspace_dir.join(out_dir)
+                    }
+                };
+                if candidate.is_dir() {
+                    let mut batch = Vec::new();
+                    collect_generated_files(workspace_dir, &candidate, &mut batch);
+                    for (rel, text) in batch {
+                        generated_map.insert(rel, text);
+                    }
+                }
+            }
+        }
+    }
+
+    for (rel, text) in maybe_run_next_typegen(workspace_dir, &touched_norm)? {
+        generated_map.insert(rel, text);
+    }
+
+    Ok(generated_map.into_iter().collect())
+}
+
+fn maybe_run_next_typegen(
+    workspace_dir: &Path,
+    touched_norm: &[String],
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut app_roots = vec![workspace_dir.to_path_buf()];
+    for pkg in discover_workspace_packages(workspace_dir) {
+        if !app_roots.contains(&pkg) {
+            app_roots.push(pkg);
+        }
+    }
+
+    let mut generated = Vec::new();
+    for app_root in app_roots {
+        if !has_next_config(&app_root) {
+            continue;
+        }
+        let tsconfig = app_root.join("tsconfig.json");
+        let Ok(ts_raw) = fs::read_to_string(&tsconfig) else {
+            continue;
+        };
+        if !ts_raw.contains(".next/types") {
+            continue;
+        }
+
+        let app_prefix = app_root
+            .strip_prefix(workspace_dir)
+            .ok()
+            .map(|p| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                if s.is_empty() { s } else { format!("{s}/") }
+            })
+            .unwrap_or_default();
+
+        let route_changed = touched_norm.iter().any(|p| {
+            let Some(rel_in_app) = (if app_prefix.is_empty() {
+                Some(p.as_str())
+            } else {
+                p.strip_prefix(&app_prefix)
+            }) else {
+                return false;
+            };
+            is_next_app_route_file(rel_in_app)
+        });
+        if !route_changed {
+            continue;
+        }
+
+        let bin_candidates = [
+            app_root.join("node_modules/.bin/next"),
+            workspace_dir.join("node_modules/.bin/next"),
+        ];
+        let Some(next_bin) = bin_candidates.into_iter().find(|b| b.is_file()) else {
+            continue;
+        };
+
+        let mut cmd = Command::new(next_bin);
+        cmd.arg("typegen")
+            .current_dir(&app_root)
+            .stdin(Stdio::null());
+        strip_git_env(&mut cmd);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("next typegen failed to spawn: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "next typegen failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        let next_types = app_root.join(".next/types");
+        if next_types.is_dir() {
+            collect_generated_files(workspace_dir, &next_types, &mut generated);
+        }
+    }
+
+    Ok(generated)
+}
+
+fn has_next_config(dir: &Path) -> bool {
+    [
+        "next.config.js",
+        "next.config.mjs",
+        "next.config.cjs",
+        "next.config.ts",
+        "next.config.mts",
+    ]
+    .iter()
+    .any(|name| dir.join(name).is_file())
+}
+
+fn is_next_app_route_file(rel_in_app: &str) -> bool {
+    let under_app = rel_in_app
+        .strip_prefix("app/")
+        .or_else(|| rel_in_app.strip_prefix("src/app/"));
+    let Some(rest) = under_app else {
+        return false;
+    };
+    let file_name = Path::new(rest)
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    matches!(
+        file_name.as_ref(),
+        "page.ts" | "page.tsx" | "layout.ts" | "layout.tsx" | "route.ts" | "route.tsx"
+    )
+}
+
+fn strip_git_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars() {
+        if k.starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+}
+
+fn prepend_node_bin_path(cmd: &mut Command, run_cwd: &Path, workspace_dir: &Path) {
+    let mut prefixes = Vec::new();
+    let cwd_bin = run_cwd.join("node_modules/.bin");
+    if cwd_bin.is_dir() {
+        prefixes.push(cwd_bin);
+    }
+    let root_bin = workspace_dir.join("node_modules/.bin");
+    if root_bin.is_dir() && !prefixes.contains(&root_bin) {
+        prefixes.push(root_bin);
+    }
+    if !prefixes.is_empty() {
+        let mut paths = prefixes;
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
 fn collect_generated_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             let p = e.path();
             if p.is_dir() {
                 collect_generated_files(root, &p, out);
-            } else if p.extension().and_then(|x| x.to_str()) == Some("ts") {
+            } else if matches!(p.extension().and_then(|x| x.to_str()), Some("ts" | "tsx")) {
                 if let (Ok(rel), Ok(text)) = (p.strip_prefix(root), fs::read_to_string(&p)) {
                     out.push((rel.to_path_buf(), text));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "txd_warm_ts_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finds_pnpm_tsserver_and_try_spawn_returns_none_without_ts() {
+        let dir = make_temp_dir("tsserver_probe");
+        assert!(find_tsserver_js(&dir).is_none());
+        assert!(WarmTsServer::try_spawn_and_warm(&dir).is_none());
+
+        let pnpm_ts =
+            dir.join("node_modules/.pnpm/typescript@5.8.2/node_modules/typescript/lib/tsserver.js");
+        fs::create_dir_all(pnpm_ts.parent().unwrap()).unwrap();
+        fs::write(&pnpm_ts, "// stub tsserver\n").unwrap();
+        assert_eq!(find_tsserver_js(&dir), Some(pnpm_ts));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tsconfig_scopes_inherit_include_exclude_across_extends() {
+        let dir = make_temp_dir("scopes");
+        fs::write(
+            dir.join("package.json"),
+            r#"{"workspaces": ["apps/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tsconfig.base.json"),
+            r#"{"include": ["src/**/*"], "exclude": ["src/ignored/**"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("apps/web/src")).unwrap();
+        fs::write(
+            dir.join("apps/web/tsconfig.json"),
+            r#"{"extends": "../../tsconfig.base.json"}"#,
+        )
+        .unwrap();
+
+        let scopes = load_tsconfig_scopes(&dir);
+        let web = scopes
+            .iter()
+            .find(|s| s.rel_dir_prefix == "apps/web/")
+            .expect("apps/web scope discovered");
+        assert!(web.includes.iter().any(|g| g.is_match("src/index.ts")));
+        assert!(web.excludes.iter().any(|g| g.is_match("src/ignored/foo.ts")));
+        assert!(!web.includes.iter().any(|g| g.is_match("scripts/gen.ts")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runs_configured_codegen_and_builtin_next_typegen() {
+        let dir = make_temp_dir("codegen");
+        fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(dir.join("app/dashboard")).unwrap();
+        fs::write(dir.join("next.config.mjs"), "export default {};\n").unwrap();
+        fs::write(
+            dir.join("tsconfig.json"),
+            r#"{"include": [".next/types/**/*.ts", "app/**/*.tsx"]}"#,
+        )
+        .unwrap();
+
+        // Stub `next` binary that writes `.next/types/routes.d.ts` when called with `typegen`
+        let next_bin = dir.join("node_modules/.bin/next");
+        fs::write(
+            &next_bin,
+            "#!/bin/sh\nmkdir -p .next/types\necho 'export type Route = \"/dashboard\";' > .next/types/routes.d.ts\n",
+        )
+        .unwrap();
+        fs::set_permissions(&next_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rule = CodegenRule {
+            trigger_globs: vec!["schema/*.graphql".to_string()],
+            cwd: None,
+            command: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "mkdir -p src/gen && echo 'export type User = { id: string };' > src/gen/types.ts"
+                    .to_string(),
+            ],
+            output_dir: Some("src/gen".to_string()),
+        };
+
+        let generated = run_configured_codegen(
+            &dir,
+            &[
+                PathBuf::from("schema/api.graphql"),
+                PathBuf::from("app/dashboard/page.tsx"),
+            ],
+            &[rule],
+        )
+        .unwrap();
+
+        let map: BTreeMap<PathBuf, String> = generated.into_iter().collect();
+        assert!(map.contains_key(&PathBuf::from("src/gen/types.ts")));
+        assert!(map.contains_key(&PathBuf::from(".next/types/routes.d.ts")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_in_memory_auto_respawns_after_worker_crash() {
+        let dir = make_temp_dir("respawn");
+        let tsserver = dir.join("node_modules/typescript/lib/tsserver.js");
+        fs::create_dir_all(tsserver.parent().unwrap()).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(
+            &tsserver,
+            r#"
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ type: "response", request_seq: req.seq, success: true, body: [] }) + "\n");
+});
+"#,
+        )
+        .unwrap();
+
+        let mut srv = WarmTsServer::spawn_and_warm(&dir).unwrap();
+        let old_pid = srv.child.id();
+        // Force-kill the worker to simulate an unexpected tsserver crash
+        let _ = srv.child.kill();
+        let _ = srv.child.wait();
+
+        let diags = srv
+            .check_in_memory(
+                &[(PathBuf::from("src/a.ts"), "export const a = 2;\n".to_string())],
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert!(diags.is_empty());
+        assert_ne!(srv.child.id(), old_pid);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
