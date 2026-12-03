@@ -13,7 +13,7 @@ use crate::spec_index::{
 };
 use crate::warm_lint::{WarmLintWorker, resolve_fast_biome_bin};
 use crate::warm_ts::{WarmTsServer, maybe_run_route_typegen, run_configured_codegen};
-use crate::warm_vitest::{RunnerOptions, SlotPool};
+use crate::warm_vitest::{RunnerOptions, SlotPool, compute_node_modules_stamp};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +24,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    Arc, Condvar, Mutex, OnceLock,
+    Arc, Condvar, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -180,6 +180,7 @@ pub struct RepoFingerprint {
     pub head_sha: String,
     pub lockfile_mtime_ns: Option<u128>,
     pub invariants_mtime_ns: Option<u128>,
+    pub node_modules_stamp: Option<String>,
 }
 
 pub struct DaemonState {
@@ -188,20 +189,33 @@ pub struct DaemonState {
     pub runner_kind: RunnerKind,
     pub db: Mutex<StateDb>,
     pub invariants: Mutex<InvariantEngine>,
-    pub ws_meta: WorkspaceTestMeta,
-    pub eslint_matcher: Option<GlobSet>,
+    pub ws_meta: Mutex<WorkspaceTestMeta>,
+    pub eslint_matcher: Mutex<Option<GlobSet>>,
     pub lockfile_sha: Mutex<String>,
     pub fingerprint: Mutex<RepoFingerprint>,
-    pub ts: Option<Mutex<WarmTsServer>>,
-    pub warm_lint: Option<Mutex<WarmLintWorker>>,
+    pub ts: Mutex<Option<WarmTsServer>>,
+    pub warm_lint: Mutex<Option<WarmLintWorker>>,
     pub slots: SlotPool,
     pub slot_count: usize,
     pub fmt_sem: CountingSemaphore,
     pub promote_lock: Mutex<()>,
+    pub verify_staged_lock: Mutex<()>,
     pub shutdown: AtomicBool,
     pub started_at: Instant,
     pub last_activity_ms: AtomicU64,
     pub in_flight: AtomicUsize,
+}
+
+impl DaemonState {
+    fn shutdown_children(&self) {
+        if let Ok(mut ts) = self.ts.lock() {
+            *ts = None;
+        }
+        if let Ok(mut wl) = self.warm_lint.lock() {
+            *wl = None;
+        }
+        self.slots.shutdown_all();
+    }
 }
 
 pub fn runner_backend_label(kind: &RunnerKind) -> &'static str {
@@ -382,6 +396,7 @@ fn capture_repo_fingerprint(git_paths: &GitPaths) -> RepoFingerprint {
         head_sha: fast_head_sha(git_paths),
         lockfile_mtime_ns: lockfile_mtime_ns(repo_root),
         invariants_mtime_ns: invariants_mtime_ns(repo_root),
+        node_modules_stamp: compute_node_modules_stamp(repo_root, ""),
     }
 }
 
@@ -391,18 +406,26 @@ fn refresh_repo_state_if_stale(state: &DaemonState) {
     let head_changed = current.head_sha != fp.head_sha;
     let lockfile_changed = current.lockfile_mtime_ns != fp.lockfile_mtime_ns;
     let invariants_changed = current.invariants_mtime_ns != fp.invariants_mtime_ns;
-    if !head_changed && !lockfile_changed && !invariants_changed {
+    let node_modules_changed = current.node_modules_stamp != fp.node_modules_stamp;
+    if !head_changed && !lockfile_changed && !invariants_changed && !node_modules_changed {
         return;
     }
 
     let repo_root = state.git_paths.worktree_root.as_path();
-    if lockfile_changed {
+    if lockfile_changed || node_modules_changed {
         *state.lockfile_sha.lock().unwrap() = compute_lockfile_hash(repo_root);
     }
     if invariants_changed {
         *state.invariants.lock().unwrap() = InvariantEngine::load(repo_root);
     }
-    if head_changed {
+    if node_modules_changed {
+        *state.eslint_matcher.lock().unwrap() =
+            build_eslint_matcher(repo_root, &state.repo_cfg.lint);
+        *state.ts.lock().unwrap() = None;
+        *state.warm_lint.lock().unwrap() = None;
+    }
+    if head_changed || node_modules_changed {
+        *state.ws_meta.lock().unwrap() = discover_workspace_meta(repo_root);
         let db = state.db.lock().unwrap();
         let _ = index_repository(repo_root, &db);
     }
@@ -449,12 +472,6 @@ pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), 
     }
 
     let slots_root = slots_root_for_repo(repo_root);
-    let ts_root = repo_root.to_path_buf();
-    let ts_handle = std::thread::spawn(move || WarmTsServer::try_spawn_and_warm(&ts_root));
-    let lint_root = repo_root.to_path_buf();
-    let lint_matcher = eslint_matcher.clone();
-    let lint_handle =
-        std::thread::spawn(move || WarmLintWorker::try_spawn(&lint_root, lint_matcher.as_ref()));
     let slots = SlotPool::new_with_options(
         repo_root,
         &slots_root,
@@ -462,16 +479,7 @@ pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), 
         &ws_meta,
         &runner_options,
     )?;
-    let ts = ts_handle
-        .join()
-        .map_err(|_| "tsserver warm thread panicked".to_string())?
-        .map(Mutex::new);
-    let warm_lint = lint_handle
-        .join()
-        .ok()
-        .flatten()
-        .map(Mutex::new);
-    let has_ts = ts.is_some();
+    let has_ts = WarmTsServer::has_tsserver(repo_root);
 
     let state = Arc::new(DaemonState {
         git_paths: git_paths.clone(),
@@ -479,16 +487,17 @@ pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), 
         runner_kind: runner_kind.clone(),
         db: Mutex::new(db),
         invariants: Mutex::new(invariants),
-        ws_meta,
-        eslint_matcher,
+        ws_meta: Mutex::new(ws_meta),
+        eslint_matcher: Mutex::new(eslint_matcher),
         lockfile_sha: Mutex::new(lockfile_sha),
         fingerprint: Mutex::new(fingerprint),
-        ts,
-        warm_lint,
+        ts: Mutex::new(None),
+        warm_lint: Mutex::new(None),
         slots,
         slot_count,
         fmt_sem: CountingSemaphore::new(8),
         promote_lock: Mutex::new(()),
+        verify_staged_lock: Mutex::new(()),
         shutdown: AtomicBool::new(false),
         started_at: Instant::now(),
         last_activity_ms: AtomicU64::new(now_epoch_ms()),
@@ -502,7 +511,7 @@ pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), 
         slot_count,
         runner_backend_label(&runner_kind),
         if has_ts {
-            "multi-tsconfig tsserver"
+            "lazy multi-tsconfig tsserver"
         } else {
             "no tsserver"
         }
@@ -512,27 +521,50 @@ pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), 
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(repo_cfg.daemon.idle_timeout_secs);
-    if idle_timeout_secs > 0 {
-        let wd_state = Arc::clone(&state);
+    let worker_idle_secs: u64 = std::env::var("TXD_WORKER_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300);
+    if idle_timeout_secs > 0 || worker_idle_secs > 0 {
+        let wd_state: Weak<DaemonState> = Arc::downgrade(&state);
         let wd_sock = sock_path.clone();
         let timeout_ms = idle_timeout_secs.saturating_mul(1000);
-        let poll = Duration::from_secs(10).min(Duration::from_secs(idle_timeout_secs));
+        let worker_idle_ms = worker_idle_secs.saturating_mul(1000);
+        let mut min_secs = 10u64;
+        if idle_timeout_secs > 0 {
+            min_secs = min_secs.min(idle_timeout_secs);
+        }
+        if worker_idle_secs > 0 {
+            min_secs = min_secs.min(worker_idle_secs);
+        }
+        let poll = Duration::from_secs(min_secs.max(1));
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(poll);
-                if wd_state.shutdown.load(Ordering::Relaxed) {
+                let Some(st) = wd_state.upgrade() else {
+                    break;
+                };
+                if st.shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                let in_flight = wd_state.in_flight.load(Ordering::Acquire);
-                let last = wd_state.last_activity_ms.load(Ordering::Relaxed);
+                let in_flight = st.in_flight.load(Ordering::Acquire);
+                let last = st.last_activity_ms.load(Ordering::Relaxed);
                 let idle_ms = now_epoch_ms().saturating_sub(last);
-                if in_flight == 0 && idle_ms >= timeout_ms {
+                if in_flight == 0 && idle_timeout_secs > 0 && idle_ms >= timeout_ms {
                     eprintln!(
                         "[txd] idle timeout ({idle_timeout_secs}s) reached; shutting down cleanly"
                     );
-                    wd_state.shutdown.store(true, Ordering::Relaxed);
+                    st.shutdown.store(true, Ordering::Relaxed);
                     let _ = UnixStream::connect(&wd_sock);
                     break;
+                }
+                if in_flight == 0 && worker_idle_secs > 0 && idle_ms >= worker_idle_ms {
+                    if let Ok(mut ts) = st.ts.try_lock() {
+                        *ts = None;
+                    }
+                    if let Ok(mut wl) = st.warm_lint.try_lock() {
+                        *wl = None;
+                    }
                 }
             }
         });
@@ -556,6 +588,7 @@ pub fn run_daemon(git_paths: &GitPaths, slots_opt: Option<usize>) -> Result<(), 
             break;
         }
     }
+    state.shutdown_children();
     drop(listener);
     let _ = fs::remove_file(&sock_path);
     drop(_daemon_lock);
@@ -1218,7 +1251,7 @@ pub fn apply_single_hunk(
     }
 }
 
-pub fn execute_prepare(state: &DaemonState, paths: &[String]) -> Result<PrepareResponse, String> {
+pub fn execute_prepare(state: &Arc<DaemonState>, paths: &[String]) -> Result<PrepareResponse, String> {
     let t0 = Instant::now();
     refresh_repo_state_if_stale(state);
     let repo_root = state.git_paths.worktree_root.as_path();
@@ -1239,9 +1272,10 @@ pub fn execute_prepare(state: &DaemonState, paths: &[String]) -> Result<PrepareR
         }
     };
 
+    let ws_meta = state.ws_meta.lock().unwrap().clone();
     let (impact, spec_invariants, active_locks, target_exports) = {
         let db = state.db.lock().unwrap();
-        let impact = match compute_impact_plan(&db, &state.ws_meta, &clean_paths) {
+        let impact = match compute_impact_plan(&db, &ws_meta, &clean_paths) {
             Ok(imp) => imp,
             Err(e) => {
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1279,6 +1313,37 @@ pub fn execute_prepare(state: &DaemonState, paths: &[String]) -> Result<PrepareR
                 content,
             });
         }
+    }
+
+    // Lazily pre-warm the touched workspace's tsserver anchor + lint worker in background
+    // while the caller reads `prepare` output, leaving untouched workspaces cold.
+    if clean_paths
+        .iter()
+        .any(|p| p.ends_with(".ts") || p.ends_with(".tsx"))
+        && !state.shutdown.load(Ordering::Relaxed)
+    {
+        let bg_weak = Arc::downgrade(state);
+        let bg_paths = clean_paths.clone();
+        std::thread::spawn(move || {
+            let Some(st) = bg_weak.upgrade() else {
+                return;
+            };
+            if st.shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            let repo_root = st.git_paths.worktree_root.as_path();
+            if WarmTsServer::has_tsserver(repo_root) {
+                if let Ok(mut ts_guard) = st.ts.lock() {
+                    if ts_guard.is_none() {
+                        *ts_guard = WarmTsServer::try_spawn_and_warm(repo_root);
+                    }
+                    if let Some(ts) = ts_guard.as_mut() {
+                        ts.warm_for_paths(&bg_paths);
+                    }
+                }
+            }
+            ensure_warm_lint_ready(&st);
+        });
     }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1431,11 +1496,12 @@ fn execute_apply_inner(
         }
     }
 
+    let ws_meta = state.ws_meta.lock().unwrap().clone();
     let impact = match state
         .db
         .lock()
         .unwrap()
-        .pipe_impact(&state.ws_meta, &all_seed_paths)
+        .pipe_impact(&ws_meta, &all_seed_paths)
     {
         Ok(plan) => plan,
         Err(e) => return fail_apply("spec_graph", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
@@ -1577,23 +1643,32 @@ fn execute_apply_inner(
             .any(|p| !tx_touched_set.contains(p.as_path()))
     });
 
-    let typecheck_ms = if let Some(ts_mutex) = &state.ts {
+    let ts_available = state
+        .ts
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+        || WarmTsServer::has_tsserver(repo_root);
+    let typecheck_ms = if ts_available {
         // Fast path: when no files were deleted/generated, every edited file already existed on disk,
         // and `ts.transpileDeclaration` proves zero isolated-declaration diagnostics + identical `.d.ts`
         // output before and after, downstream importers cannot change diagnostics—check edited files only.
         let can_skip_caller_cone = deleted_rel_paths.is_empty()
             && generated_overrides.is_empty()
-            && !ts_overrides.is_empty()
-            && state.warm_lint.as_ref().is_some_and(|wl_mutex| {
+            && ts_overrides.iter().any(|(p, _)| is_ts_source_path(p))
+            && {
                 let mut pairs: Vec<(String, &str, &str)> = Vec::with_capacity(ts_overrides.len());
+                let mut eligible = true;
                 for (rel_pb, new_code) in &ts_overrides {
                     let rel_s = rel_pb.to_string_lossy().replace('\\', "/");
                     if rel_s.ends_with(".d.ts") {
-                        return false;
+                        eligible = false;
+                        break;
                     }
                     if rel_s.ends_with(".ts") || rel_s.ends_with(".tsx") {
                         let Some(old_code) = pre_edit_disk_texts.get(&rel_s) else {
-                            return false;
+                            eligible = false;
+                            break;
                         };
                         pairs.push((rel_s, old_code.as_str(), new_code.as_str()));
                     } else if rel_s.ends_with(".js")
@@ -1601,58 +1676,58 @@ fn execute_apply_inner(
                         || rel_s.ends_with(".mjs")
                         || rel_s.ends_with(".cjs")
                     {
-                        return false;
+                        eligible = false;
+                        break;
                     }
                 }
-                if pairs.is_empty() {
-                    return false;
+                if eligible && !pairs.is_empty() {
+                    ensure_warm_lint_ready(state);
+                    let ref_triples: Vec<(&str, &str, &str)> = pairs
+                        .iter()
+                        .map(|(p, o, n)| (p.as_str(), *o, *n))
+                        .collect();
+                    state
+                        .warm_lint
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| {
+                            g.as_mut()
+                                .map(|wl| wl.declarations_unchanged(&ref_triples))
+                        })
+                        .unwrap_or(false)
+                } else {
+                    false
                 }
-                let ref_triples: Vec<(&str, &str, &str)> = pairs
-                    .iter()
-                    .map(|(p, o, n)| (p.as_str(), *o, *n))
-                    .collect();
-                wl_mutex
-                    .lock()
-                    .map(|mut wl| wl.declarations_unchanged(&ref_triples))
-                    .unwrap_or(false)
-            });
+            };
 
         let check_cone: &[String] = if can_skip_caller_cone {
             &[]
         } else {
             &impact.typecheck_cone
         };
+        let disk_sync = live_dirty
+            .as_ref()
+            .filter(|_| other_dirty_exists)
+            .map(|ld| (ld.present.as_slice(), ld.deleted.as_slice()));
 
-        let ts_errors = {
-            let mut ts = ts_mutex.lock().unwrap();
-            if let Some(ld) = &live_dirty {
-                if other_dirty_exists {
-                    let _ = ts.reload_disk_files(&ld.present, &ld.deleted);
-                }
-            }
-            match ts.check_in_memory(
-                &ts_overrides,
-                &generated_overrides,
-                &deleted_rel_paths,
-                check_cone,
-            ) {
-                Ok(errs) => errs,
-                Err(e) => vec![e],
-            }
+        let (elapsed, verified_tc) = match run_typecheck_stage(
+            state,
+            slot_used,
+            lint_ms,
+            total_t0,
+            ts_t0,
+            &ts_overrides,
+            &generated_overrides,
+            &deleted_rel_paths,
+            check_cone,
+            disk_sync,
+        ) {
+            Ok(res) => res,
+            Err(resp) => return resp,
         };
-        let elapsed = ts_t0.elapsed().as_secs_f64() * 1000.0;
-        if !ts_errors.is_empty() {
-            return fail_apply(
-                "typecheck",
-                ts_errors,
-                slot_used,
-                lint_ms,
-                elapsed,
-                0.0,
-                total_t0,
-            );
+        if verified_tc {
+            verified_stages.push("typecheck".to_string());
         }
-        verified_stages.push("typecheck".to_string());
         elapsed
     } else {
         ts_t0.elapsed().as_secs_f64() * 1000.0
@@ -1660,7 +1735,8 @@ fn execute_apply_inner(
 
     // 7. Run affected suites (`Bun` with per-file isolated subprocesses OR warm `Vitest`)
     let spec_t0 = Instant::now();
-    let spec_res = slot.run_specs(&invalidated, &impact.affected_specs);
+    let spec_res =
+        slot.run_specs_with_scope(&invalidated, &impact.affected_specs, impact.run_all_suites);
     let specs_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
 
     let outcome = match spec_res {
@@ -1779,7 +1855,7 @@ fn execute_apply_inner(
                                 && impact.run_all_suites
                                 && (pre_stages.contains(&"tests:affected".to_string())
                                     || pre_stages.contains(&"tests:all".to_string()))
-                                && (state.ts.is_none()
+                                && (!WarmTsServer::has_tsserver(repo_root)
                                     || pre_stages.contains(&"typecheck".to_string())))
                     });
                 }
@@ -1844,8 +1920,8 @@ fn execute_apply_inner(
                 let _ =
                     promote_mutations_atomic(&slot.repo_dir, repo_root, &generated_rel_paths, &[]);
             }
-            if let Some(ts_mutex) = &state.ts {
-                if let Ok(mut ts) = ts_mutex.lock() {
+            if let Ok(mut ts_guard) = state.ts.lock() {
+                if let Some(ts) = ts_guard.as_mut() {
                     let _ = ts.reload_disk_files(&written_only_pb, &deleted_rel_paths);
                 }
             }
@@ -2025,6 +2101,7 @@ fn execute_verify_worktree_inner(state: &DaemonState) -> ApplyResponse {
 
 fn execute_verify_staged_inner(state: &DaemonState, raw_index_file: Option<&str>) -> ApplyResponse {
     let total_t0 = Instant::now();
+    let _vs_guard = state.verify_staged_lock.lock().unwrap();
     refresh_repo_state_if_stale(state);
     let repo_root = state.git_paths.worktree_root.as_path();
     let lockfile_sha = state.lockfile_sha.lock().unwrap().clone();
@@ -2038,6 +2115,38 @@ fn execute_verify_staged_inner(state: &DaemonState, raw_index_file: Option<&str>
         Err(e) => return fail_apply("git_status", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
     };
     if snap.staged_present.is_empty() && snap.staged_deleted.is_empty() {
+        return empty_verify_receipt_response(
+            state,
+            snap.tree_sha,
+            &lockfile_sha,
+            Instant::now(),
+            total_t0,
+        );
+    }
+
+    // Singleflight deduplication: if concurrent callers verify the exact same staged tree,
+    // return immediately once required verification stages are already recorded.
+    let existing_stages = state
+        .db
+        .lock()
+        .unwrap()
+        .verified_stages(&snap.tree_sha, &lockfile_sha)
+        .unwrap_or_default();
+    let biome_enabled = state
+        .repo_cfg
+        .lint
+        .biome
+        .unwrap_or_else(|| has_biome_config(repo_root));
+    let eslint_enabled = state.eslint_matcher.lock().unwrap().is_some();
+    let ts_ok = !WarmTsServer::has_tsserver(repo_root)
+        || existing_stages.iter().any(|s| s == "typecheck");
+    let biome_ok = !biome_enabled || existing_stages.iter().any(|s| s == "biome-check");
+    let eslint_ok = !eslint_enabled || existing_stages.iter().any(|s| s == "eslint");
+    if ts_ok
+        && biome_ok
+        && eslint_ok
+        && existing_stages.iter().any(|s| s == "tests:affected")
+    {
         return empty_verify_receipt_response(
             state,
             snap.tree_sha,
@@ -2202,9 +2311,10 @@ fn run_verify_pipeline(
     }
 
     // 2. Compute impact plan BEFORE re-indexing so deleted files pull in importers
+    let ws_meta = state.ws_meta.lock().unwrap().clone();
     let mut impact = match compute_impact_plan_with_untracked(
         &state.db.lock().unwrap(),
-        &state.ws_meta,
+        &ws_meta,
         &all_seed_paths,
         untracked_set,
     ) {
@@ -2278,41 +2388,29 @@ fn run_verify_pipeline(
         }
     }
 
-    let typecheck_ms = if let Some(ts_mutex) = &state.ts {
-        let ts_errors = {
-            let mut ts = ts_mutex.lock().unwrap();
-            let _ = ts.reload_disk_files(disk_sync_present, disk_sync_deleted);
-            match ts.check_in_memory(
-                &ts_overrides,
-                &generated_overrides,
-                ts_deleted,
-                &impact.typecheck_cone,
-            ) {
-                Ok(errs) => errs,
-                Err(e) => vec![e],
-            }
-        };
-        let elapsed = ts_t0.elapsed().as_secs_f64() * 1000.0;
-        if !ts_errors.is_empty() {
-            return fail_apply(
-                "typecheck",
-                ts_errors,
-                slot_used,
-                lint_ms,
-                elapsed,
-                0.0,
-                total_t0,
-            );
-        }
-        verified_stages.push("typecheck".to_string());
-        elapsed
-    } else {
-        ts_t0.elapsed().as_secs_f64() * 1000.0
+    let (typecheck_ms, verified_tc) = match run_typecheck_stage(
+        state,
+        slot_used,
+        lint_ms,
+        total_t0,
+        ts_t0,
+        &ts_overrides,
+        &generated_overrides,
+        ts_deleted,
+        &impact.typecheck_cone,
+        Some((disk_sync_present, disk_sync_deleted)),
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
     };
+    if verified_tc {
+        verified_stages.push("typecheck".to_string());
+    }
 
     // 5. Run affected suites
     let spec_t0 = Instant::now();
-    let spec_res = slot.run_specs(invalidated, &impact.affected_specs);
+    let spec_res =
+        slot.run_specs_with_scope(invalidated, &impact.affected_specs, impact.run_all_suites);
     let specs_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
 
     let outcome = match spec_res {
@@ -2583,6 +2681,78 @@ fn has_prettier_config(slot_repo: &Path) -> bool {
     false
 }
 
+fn is_ts_source_path(p: &Path) -> bool {
+    matches!(p.extension().and_then(|e| e.to_str()), Some("ts" | "tsx"))
+}
+
+fn ensure_warm_lint_ready(state: &DaemonState) {
+    let repo_root = state.git_paths.worktree_root.as_path();
+    let matcher = state.eslint_matcher.lock().unwrap().clone();
+    if let Ok(mut wl_guard) = state.warm_lint.lock() {
+        if wl_guard.is_none() {
+            *wl_guard = WarmLintWorker::try_spawn(repo_root, matcher.as_ref());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_typecheck_stage(
+    state: &DaemonState,
+    slot_used: usize,
+    lint_ms: f64,
+    total_t0: Instant,
+    ts_t0: Instant,
+    ts_overrides: &[(PathBuf, String)],
+    generated_overrides: &[(PathBuf, String)],
+    ts_deleted: &[PathBuf],
+    check_cone: &[String],
+    disk_sync: Option<(&[PathBuf], &[PathBuf])>,
+) -> Result<(f64, bool), ApplyResponse> {
+    let repo_root = state.git_paths.worktree_root.as_path();
+    let needs_ts = ts_overrides.iter().any(|(p, _)| is_ts_source_path(p)) || !check_cone.is_empty();
+    if !needs_ts {
+        let elapsed = ts_t0.elapsed().as_secs_f64() * 1000.0;
+        let ts_available = state.ts.lock().map(|g| g.is_some()).unwrap_or(false)
+            || WarmTsServer::has_tsserver(repo_root);
+        return Ok((elapsed, ts_available));
+    }
+
+    let mut ts_guard = state.ts.lock().unwrap();
+    if ts_guard.is_none() {
+        *ts_guard = WarmTsServer::try_spawn_and_warm(repo_root);
+    }
+    let Some(ts) = ts_guard.as_mut() else {
+        return Ok((ts_t0.elapsed().as_secs_f64() * 1000.0, false));
+    };
+
+    let _tc_permit = crate::governor::acquire_for_typecheck();
+    if let Some((present, deleted)) = disk_sync {
+        let _ = ts.reload_disk_files(present, deleted);
+    }
+    let ts_errors = match ts.check_in_memory(
+        ts_overrides,
+        generated_overrides,
+        ts_deleted,
+        check_cone,
+    ) {
+        Ok(errs) => errs,
+        Err(e) => vec![e],
+    };
+    let elapsed = ts_t0.elapsed().as_secs_f64() * 1000.0;
+    if !ts_errors.is_empty() {
+        return Err(fail_apply(
+            "typecheck",
+            ts_errors,
+            slot_used,
+            lint_ms,
+            elapsed,
+            0.0,
+            total_t0,
+        ));
+    }
+    Ok((elapsed, true))
+}
+
 fn run_slot_linters_and_formatters(
     state: &DaemonState,
     slot_repo: &Path,
@@ -2591,11 +2761,12 @@ fn run_slot_linters_and_formatters(
     verified_stages: &mut Vec<String>,
 ) -> Result<(), (&'static str, String)> {
     let _permit = state.fmt_sem.acquire();
+    let matcher = state.eslint_matcher.lock().unwrap().clone();
     run_linters_with_warm_worker(
         slot_repo,
         &state.repo_cfg.lint,
-        state.eslint_matcher.as_ref(),
-        state.warm_lint.as_ref(),
+        matcher.as_ref(),
+        Some((state.git_paths.worktree_root.as_path(), &state.warm_lint)),
         files,
         check_only,
         verified_stages,
@@ -2626,7 +2797,7 @@ fn run_linters_with_warm_worker(
     slot_repo: &Path,
     lint_cfg: &LintConfig,
     eslint_matcher: Option<&GlobSet>,
-    warm_lint: Option<&Mutex<WarmLintWorker>>,
+    warm_lint: Option<(&Path, &Mutex<Option<WarmLintWorker>>)>,
     files: &[(String, String)],
     check_only: bool,
     verified_stages: &mut Vec<String>,
@@ -2677,7 +2848,7 @@ fn run_linters_with_warm_worker(
             });
             let mut handled_in_mem = false;
             if !touches_eslint_cfg {
-                if let Some(wl_mutex) = warm_lint {
+                if let Some((repo_root, wl_mutex)) = warm_lint {
                     let owned_disk: Vec<String>;
                     let refs: Option<Vec<(&str, &str)>> = if check_only {
                         Some(matched.clone())
@@ -2695,11 +2866,16 @@ fn run_linters_with_warm_worker(
                         })
                     };
                     if let Some(ref_slice) = refs {
-                        if let Ok(mut wl) = wl_mutex.lock() {
-                            if let Some(outcome) = wl.lint_eslint_in_memory(&ref_slice) {
-                                handled_in_mem = true;
-                                if let Err(err) = outcome {
-                                    return Err(("eslint", err));
+                        if let Ok(mut wl_guard) = wl_mutex.lock() {
+                            if wl_guard.is_none() {
+                                *wl_guard = WarmLintWorker::try_spawn(repo_root, Some(matcher));
+                            }
+                            if let Some(wl) = wl_guard.as_mut() {
+                                if let Some(outcome) = wl.lint_eslint_in_memory(&ref_slice) {
+                                    handled_in_mem = true;
+                                    if let Err(err) = outcome {
+                                        return Err(("eslint", err));
+                                    }
                                 }
                             }
                         }

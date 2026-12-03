@@ -22,6 +22,7 @@ pub struct InitOptions {
     pub cursor: bool,
     pub claude: bool,
     pub codex: bool,
+    pub antigravity: bool,
     pub hooks: bool,
     pub write: bool,
 }
@@ -59,13 +60,22 @@ pub enum HookWriteOutcome {
 }
 
 // ============================================================================
-// `txd init` Extensions (--mcp, --cursor, --claude, --codex, --hooks, --write)
+// `txd init` Extensions (--mcp, --cursor, --claude, --codex, --antigravity, --hooks, --write)
 // ============================================================================
 
 pub fn run_init_extensions(
     git_paths: &GitPaths,
     exe: &Path,
     opts: &InitOptions,
+) -> Result<(), String> {
+    run_init_extensions_with_home(git_paths, exe, opts, &home_dir())
+}
+
+pub fn run_init_extensions_with_home(
+    git_paths: &GitPaths,
+    exe: &Path,
+    opts: &InitOptions,
+    home: &Path,
 ) -> Result<(), String> {
     if opts.mcp || opts.claude {
         let mcp_path = git_paths.worktree_root.join(".mcp.json");
@@ -79,6 +89,12 @@ pub fn run_init_extensions(
         println!("✔ Cursor MCP    : {}", cursor_path.display());
     }
 
+    if opts.antigravity {
+        let agy_path = home.join(".gemini/config/mcp_config.json");
+        merge_mcp_json(&agy_path, exe)?;
+        println!("✔ Antigravity   : {}", agy_path.display());
+    }
+
     if opts.claude {
         let guide_path = write_claude_agent_instructions(git_paths)?;
         println!("✔ Claude guide  : {} (stealth, untracked)", guide_path.display());
@@ -90,7 +106,7 @@ pub fn run_init_extensions(
         println!("\nCodex MCP config (~/.codex/config.toml):");
         println!("{snippet}");
         if opts.write {
-            let codex_path = home_dir().join(".codex/config.toml");
+            let codex_path = home.join(".codex/config.toml");
             match upsert_codex_config(&codex_path, exe)? {
                 CodexWriteOutcome::Added => {
                     println!("✔ Appended [mcp_servers.txd] to {}", codex_path.display());
@@ -238,6 +254,7 @@ pub fn upsert_codex_config(codex_path: &Path, exe: &Path) -> Result<CodexWriteOu
 }
 
 const TXD_STAGE_GUARD_HELPER: &str = r#"# txd:stage-guard
+# Always call txd_stage_verified in the parent shell: if ! txd_stage_verified "<stage>"; then ( ... ) & fi
 TXD_BIN="${TXD_BIN:-$(command -v txd 2>/dev/null || true)}"
 [ -z "$TXD_BIN" ] && [ -x "$HOME/.local/bin/txd" ] && TXD_BIN="$HOME/.local/bin/txd"
 STAGED_TREE_SHA="$(git write-tree 2>/dev/null || true)"
@@ -247,11 +264,11 @@ txd_stage_verified() {
     case ",${TXD_VERIFIED_STAGES:-}," in *",$1,"*) return 0 ;; esac
   fi
   [ -n "$TXD_BIN" ] && [ -n "$STAGED_TREE_SHA" ] || return 1
-  "$TXD_BIN" check-receipt "$STAGED_TREE_SHA" --stage "$1" && return 0
+  "$TXD_BIN" check-receipt "$STAGED_TREE_SHA" --stage "$1" >/dev/null 2>&1 && return 0
   if [ "$TXD_AUTO_VERIFIED" = "0" ]; then
     TXD_AUTO_VERIFIED=1
     "$TXD_BIN" verify --staged || exit $?
-    "$TXD_BIN" check-receipt "$STAGED_TREE_SHA" --stage "$1" && return 0
+    "$TXD_BIN" check-receipt "$STAGED_TREE_SHA" --stage "$1" >/dev/null 2>&1 && return 0
   fi
   return 1
 }"#;
@@ -264,13 +281,12 @@ fn hook_is_wired(content: &str) -> bool {
 }
 
 fn inspect_and_print_hooks(git_paths: &GitPaths) {
-    let candidates = [
-        (".husky/pre-commit", git_paths.worktree_root.join(".husky/pre-commit")),
-        (".husky/pre-push", git_paths.worktree_root.join(".husky/pre-push")),
-        (".git/hooks/pre-commit", git_paths.common_dir.join("hooks/pre-commit")),
-    ];
+    let (hooks_path, candidates) = resolve_active_hook_candidates(git_paths);
 
     println!("\nHook inspection:");
+    if let Some(hp) = hooks_path {
+        println!("  core.hooksPath = {hp}");
+    }
     for (label, path) in &candidates {
         if path.is_file() {
             let wired = fs::read_to_string(path)
@@ -412,6 +428,18 @@ pub fn inject_txd_stage_guard(content: &str) -> String {
                 idx = end_idx + 1;
                 continue;
             }
+            // Wrap background `( <linter/test> ) ... &` subshells in the parent shell so
+            // TXD_AUTO_VERIFIED updates persist across stages on a single commit.
+            if let Some((stage, end_idx)) = single_stage_subshell_block(body, idx) {
+                let indent: String = raw.chars().take_while(|c| c.is_whitespace()).collect();
+                out.push(format!("{indent}if ! txd_stage_verified \"{stage}\"; then"));
+                for inner in &body[idx..=end_idx] {
+                    out.push(format!("  {inner}"));
+                }
+                out.push(format!("{indent}fi"));
+                idx = end_idx + 1;
+                continue;
+            }
         }
 
         if block_depth == 0 && !opens_block && !starts_continuation {
@@ -469,6 +497,21 @@ fn strip_existing_stage_guard_helper(content: &str) -> String {
     out.join("\n")
 }
 
+fn is_subshell_opener(trimmed: &str) -> bool {
+    trimmed == "(" || trimmed.starts_with("( ")
+}
+
+fn is_subshell_closer(trimmed: &str) -> bool {
+    trimmed == ")"
+        || trimmed.starts_with(") ")
+        || trimmed.starts_with(")>")
+        || trimmed.starts_with(")&")
+}
+
+fn is_pid_capture(trimmed: &str) -> bool {
+    trimmed.starts_with("PID_") && trimmed.ends_with("=$!")
+}
+
 fn single_stage_if_block(lines: &[&str], start: usize) -> Option<(&'static str, usize)> {
     let head = lines[start].trim();
     if !head.starts_with("if ")
@@ -479,13 +522,30 @@ fn single_stage_if_block(lines: &[&str], start: usize) -> Option<(&'static str, 
         return None;
     }
     let mut stage: Option<&'static str> = None;
+    let mut in_subshell = false;
     for (offset, raw) in lines[start + 1..].iter().enumerate() {
         let end_idx = start + 1 + offset;
         let t = raw.trim();
         if t == "fi" {
+            if in_subshell {
+                return None;
+            }
             return stage.map(|s| (s, end_idx));
         }
-        if t.is_empty() || t.starts_with('#') || t.starts_with("echo ") || t.starts_with("printf ") {
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with("echo ")
+            || t.starts_with("printf ")
+            || is_pid_capture(t)
+        {
+            continue;
+        }
+        if is_subshell_opener(t) && !in_subshell {
+            in_subshell = true;
+            continue;
+        }
+        if is_subshell_closer(t) && in_subshell {
+            in_subshell = false;
             continue;
         }
         if is_block_opener(t)
@@ -505,12 +565,46 @@ fn single_stage_if_block(lines: &[&str], start: usize) -> Option<(&'static str, 
     None
 }
 
+fn single_stage_subshell_block(lines: &[&str], start: usize) -> Option<(&'static str, usize)> {
+    let head = lines[start].trim();
+    if !is_subshell_opener(head) {
+        return None;
+    }
+    let mut stage: Option<&'static str> = None;
+    for (offset, raw) in lines[start + 1..].iter().enumerate() {
+        let cur_idx = start + 1 + offset;
+        let t = raw.trim();
+        if is_subshell_closer(t) {
+            let s = stage?;
+            let final_idx = if lines.get(cur_idx + 1).is_some_and(|n| is_pid_capture(n.trim())) {
+                cur_idx + 1
+            } else {
+                cur_idx
+            };
+            return Some((s, final_idx));
+        }
+        if t.is_empty() || t.starts_with('#') || t.starts_with("echo ") || t.starts_with("printf ") {
+            continue;
+        }
+        if is_block_opener(t) || is_block_closer(t) || t.ends_with('\\') {
+            return None;
+        }
+        let s = classify_hook_command(t)?;
+        if stage.is_some_and(|prev| prev != s) {
+            return None;
+        }
+        stage = Some(s);
+    }
+    None
+}
+
 fn is_block_opener(trimmed: &str) -> bool {
     trimmed.starts_with("if ")
         || trimmed.starts_with("for ")
         || trimmed.starts_with("while ")
         || trimmed.starts_with("until ")
         || trimmed.starts_with("case ")
+        || is_subshell_opener(trimmed)
         || trimmed.ends_with("() {")
         || trimmed.ends_with("(){")
 }
@@ -523,7 +617,11 @@ fn is_inline_closed_block(trimmed: &str) -> bool {
 }
 
 fn is_block_closer(trimmed: &str) -> bool {
-    trimmed == "fi" || trimmed == "done" || trimmed == "esac" || trimmed == "}"
+    trimmed == "fi"
+        || trimmed == "done"
+        || trimmed == "esac"
+        || trimmed == "}"
+        || is_subshell_closer(trimmed)
 }
 
 fn is_protected_hook_line(lower: &str) -> bool {
@@ -574,7 +672,7 @@ fn classify_hook_command(trimmed: &str) -> Option<&'static str> {
     if lower.contains("biome check") || lower.contains("@biomejs/biome") {
         return Some("biome-check");
     }
-    if has_word_token(&lower, "eslint") {
+    if has_word_token(&lower, "eslint") || lower.contains("run_eslint") {
         return Some("eslint");
     }
     if lower.contains("typecheck")
@@ -698,7 +796,7 @@ pub fn run_doctor_with_home(git_paths: &GitPaths, home: &Path) -> DoctorReport {
         check_typescript_and_node(&git_paths.worktree_root),
         check_linters_formatters(&git_paths.worktree_root),
         check_test_runner(git_paths),
-        check_mcp_and_hooks(git_paths),
+        check_mcp_and_hooks(git_paths, home),
     ];
 
     let ok = !checks.iter().any(|c| c.status == "fail");
@@ -1174,29 +1272,97 @@ fn check_test_runner(git_paths: &GitPaths) -> DoctorCheck {
     }
 }
 
-fn check_mcp_and_hooks(git_paths: &GitPaths) -> DoctorCheck {
+fn git_config_hooks_path(git_paths: &GitPaths) -> Option<String> {
+    let out = Command::new("/usr/bin/git")
+        .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .args(["config", "--get", "core.hooksPath"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+fn resolve_active_hook_candidates(git_paths: &GitPaths) -> (Option<String>, Vec<(String, PathBuf)>) {
+    let repo_root = &git_paths.worktree_root;
+    let raw_hp = git_config_hooks_path(git_paths);
+    if let Some(ref hp) = raw_hp {
+        let hp_norm = hp.trim_end_matches('/').replace('\\', "/");
+        let hp_path = if Path::new(&hp_norm).is_absolute() {
+            PathBuf::from(&hp_norm)
+        } else {
+            repo_root.join(&hp_norm)
+        };
+
+        // Husky v9 sets `core.hooksPath = .husky/_`, which dispatches to `.husky/pre-commit` & `pre-push`.
+        let (label_prefix, active_dir) = if hp_norm == ".husky/_" || hp_norm.ends_with("/.husky/_") {
+            (
+                ".husky".to_string(),
+                hp_path.parent().unwrap_or(&hp_path).to_path_buf(),
+            )
+        } else if hp_norm == ".husky" || hp_norm.ends_with("/.husky") {
+            (".husky".to_string(), hp_path)
+        } else {
+            (hp_norm, hp_path)
+        };
+
+        let candidates = vec![
+            (
+                format!("{label_prefix}/pre-commit"),
+                active_dir.join("pre-commit"),
+            ),
+            (
+                format!("{label_prefix}/pre-push"),
+                active_dir.join("pre-push"),
+            ),
+        ];
+        return (raw_hp, candidates);
+    }
+
+    let candidates = vec![
+        (
+            ".husky/pre-commit".to_string(),
+            repo_root.join(".husky/pre-commit"),
+        ),
+        (
+            ".husky/pre-push".to_string(),
+            repo_root.join(".husky/pre-push"),
+        ),
+        (
+            ".git/hooks/pre-commit".to_string(),
+            git_paths.common_dir.join("hooks/pre-commit"),
+        ),
+    ];
+    (None, candidates)
+}
+
+fn check_mcp_and_hooks(git_paths: &GitPaths, home: &Path) -> DoctorCheck {
     let repo_root = &git_paths.worktree_root;
     let mcp_root = repo_root.join(".mcp.json");
     let mcp_cursor = repo_root.join(".cursor/mcp.json");
+    let mcp_antigravity = home.join(".gemini/config/mcp_config.json");
 
     let has_mcp_root = json_has_txd_mcp(&mcp_root);
     let has_mcp_cursor = json_has_txd_mcp(&mcp_cursor);
-    let any_mcp = has_mcp_root || has_mcp_cursor;
+    let has_mcp_antigravity = json_has_txd_mcp(&mcp_antigravity);
+    let any_mcp = has_mcp_root || has_mcp_cursor || has_mcp_antigravity;
 
-    let hook_paths = [
-        (".husky/pre-commit", repo_root.join(".husky/pre-commit")),
-        (".husky/pre-push", repo_root.join(".husky/pre-push")),
-        (".git/hooks/pre-commit", git_paths.common_dir.join("hooks/pre-commit")),
-    ];
+    let (hooks_path, hook_paths) = resolve_active_hook_candidates(git_paths);
 
     let mut wired_hooks = Vec::new();
-    let mut unwired_hooks = Vec::new();
+    let mut unwired_required = Vec::new();
+    let mut unwired_optional = Vec::new();
     for (label, path) in &hook_paths {
         if path.is_file() {
             if fs::read_to_string(path).is_ok_and(|c| hook_is_wired(&c)) {
-                wired_hooks.push(*label);
+                wired_hooks.push(label.as_str());
+            } else if label.ends_with("/pre-push") {
+                unwired_optional.push(label.as_str());
             } else {
-                unwired_hooks.push(*label);
+                unwired_required.push(label.as_str());
             }
         }
     }
@@ -1210,14 +1376,31 @@ fn check_mcp_and_hooks(git_paths: &GitPaths) -> DoctorCheck {
         ".cursor/mcp.json : {}",
         if has_mcp_cursor { "txd configured" } else { "not configured" }
     ));
+    details.push(format!(
+        "antigravity MCP  : {}",
+        if has_mcp_antigravity {
+            "txd configured"
+        } else {
+            "not configured"
+        }
+    ));
+    if let Some(hp) = hooks_path {
+        details.push(format!("core.hooksPath   : {hp}"));
+    }
     if !wired_hooks.is_empty() {
         details.push(format!("wired hooks      : {}", wired_hooks.join(", ")));
     }
-    if !unwired_hooks.is_empty() {
-        details.push(format!("unwired hooks    : {}", unwired_hooks.join(", ")));
+    if !unwired_required.is_empty() {
+        details.push(format!("unwired hooks    : {}", unwired_required.join(", ")));
+    }
+    if !unwired_optional.is_empty() {
+        details.push(format!(
+            "optional hooks   : {} (not stage-guarded)",
+            unwired_optional.join(", ")
+        ));
     }
 
-    if any_mcp && !wired_hooks.is_empty() {
+    if any_mcp && !wired_hooks.is_empty() && unwired_required.is_empty() {
         DoctorCheck {
             id: "mcp_hooks".to_string(),
             label: "MCP & Hooks".to_string(),
@@ -1225,6 +1408,19 @@ fn check_mcp_and_hooks(git_paths: &GitPaths) -> DoctorCheck {
             summary: format!("MCP ready; receipts wired in {}", wired_hooks.join(", ")),
             details,
             hint: None,
+        }
+    } else if any_mcp && !wired_hooks.is_empty() {
+        DoctorCheck {
+            id: "mcp_hooks".to_string(),
+            label: "MCP & Hooks".to_string(),
+            status: "warn".to_string(),
+            summary: format!(
+                "MCP ready; partially wired ({}) — unwired: {}",
+                wired_hooks.join(", "),
+                unwired_required.join(", ")
+            ),
+            details,
+            hint: Some("Run `txd init --hooks --write` or guard active hooks with txd_stage_verified".to_string()),
         }
     } else {
         let mut missing = Vec::new();
@@ -1985,14 +2181,16 @@ bun run test:db
             cursor: true,
             claude: true,
             codex: false,
+            antigravity: true,
             hooks: true,
             write: true,
         };
-        run_init_extensions(&git_paths, exe, &opts).unwrap();
+        run_init_extensions_with_home(&git_paths, exe, &opts, &dir).unwrap();
 
-        // Verify .mcp.json, .cursor/mcp.json, stealth AGENT_INSTRUCTIONS.md, and .git/hooks/pre-commit
+        // Verify .mcp.json, .cursor/mcp.json, Antigravity mcp_config.json, AGENT_INSTRUCTIONS.md, and .git/hooks/pre-commit
         assert!(json_has_txd_mcp(&dir.join(".mcp.json")));
         assert!(json_has_txd_mcp(&dir.join(".cursor/mcp.json")));
+        assert!(json_has_txd_mcp(&dir.join(".gemini/config/mcp_config.json")));
         assert!(git_paths.txd_info_dir().join("AGENT_INSTRUCTIONS.md").is_file());
 
         let hook_path = git_paths.common_dir.join("hooks/pre-commit");
@@ -2131,5 +2329,78 @@ bun run test:db
 
         let _ = fs::remove_dir_all(&fake_home);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_respects_core_hooks_path_husky_and_ignores_inactive_git_hooks() {
+        let dir = init_temp_git_repo("doctor_husky_hookspath");
+        let status = Command::new("/usr/bin/git")
+            .current_dir(&dir)
+            .args(["config", "core.hooksPath", ".husky/_"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let husky_pc = dir.join(".husky/pre-commit");
+        fs::create_dir_all(husky_pc.parent().unwrap()).unwrap();
+        fs::write(&husky_pc, "#!/bin/sh\n# txd:stage-guard\n").unwrap();
+        // Unwired optional pre-push hook remains informational, not a doctor warning.
+        fs::write(dir.join(".husky/pre-push"), "#!/bin/sh\necho push\n").unwrap();
+
+        let git_paths = GitPaths::resolve(&dir).unwrap();
+        // Inactive legacy .git/hooks/pre-commit exists and is unwired; Git ignores it under core.hooksPath.
+        let inactive = git_paths.common_dir.join("hooks/pre-commit");
+        fs::create_dir_all(inactive.parent().unwrap()).unwrap();
+        fs::write(&inactive, "#!/bin/sh\necho unwired\n").unwrap();
+
+        let fake_home = make_temp_dir("doctor_fake_home");
+        merge_mcp_json(
+            &fake_home.join(".gemini/config/mcp_config.json"),
+            Path::new("/usr/local/bin/txd"),
+        )
+        .unwrap();
+
+        let report = run_doctor_with_home(&git_paths, &fake_home);
+        let mcp_check = report.checks.iter().find(|c| c.id == "mcp_hooks").unwrap();
+        assert_eq!(mcp_check.status, "ok", "unexpected details: {:?}", mcp_check.details);
+        assert!(mcp_check.details.iter().any(|d| d.contains("core.hooksPath   : .husky/_")));
+        assert!(!mcp_check.details.iter().any(|d| d.contains("unwired hooks")));
+
+        let _ = fs::remove_dir_all(&fake_home);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inject_txd_stage_guard_wraps_subshells_in_parent_shell() {
+        let raw = r#"#!/bin/sh
+(
+  gitleaks protect --staged --verbose
+) >"$CHECK_TMP/gitleaks.log" 2>&1 &
+PID_GITLEAKS=$!
+
+(
+  run_biome check --no-errors-on-unmatched src
+) >"$CHECK_TMP/biome.log" 2>&1 &
+PID_BIOME=$!
+
+if [ -n "$TC_FILTERS" ]; then
+  (
+    run_typecheck
+  ) >"$CHECK_TMP/typecheck.log" 2>&1 &
+  PID_TYPECHECK=$!
+fi
+
+(
+  bun scripts/run-tests.ts --changed
+) >"$CHECK_TMP/tests.log" 2>&1 &
+PID_TESTS=$!
+"#;
+        let injected = inject_txd_stage_guard(raw);
+        assert!(injected.contains(">/dev/null 2>&1 && return 0"));
+        assert!(injected.contains("if ! txd_stage_verified \"biome-check\"; then\n  (\n    run_biome check"));
+        assert!(injected.contains("if [ -n \"$TC_FILTERS\" ] && ! txd_stage_verified \"typecheck\"; then"));
+        assert!(injected.contains("if ! txd_stage_verified \"tests:affected\"; then\n  (\n    bun scripts/run-tests.ts --changed\n  )"));
+        // gitleaks subshell remains unguarded
+        assert!(injected.contains("\n(\n  gitleaks protect --staged --verbose\n) >\"$CHECK_TMP/gitleaks.log\""));
     }
 }

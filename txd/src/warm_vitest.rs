@@ -1,7 +1,9 @@
 use crate::cow::clone_path_cow;
-use crate::git_tree::{DirtyWorktreePaths, GitPaths, head_commit_sha, list_worktree_dirty_paths};
+use crate::git_tree::{
+    DirtyWorktreePaths, GitPaths, compute_lockfile_hash, head_commit_sha, list_worktree_dirty_paths,
+};
 pub use crate::spec_index::RunnerKind;
-use crate::spec_index::WorkspaceTestMeta;
+use crate::spec_index::{WorkspaceTestMeta, discover_workspace_packages};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, File, OpenOptions};
@@ -12,8 +14,11 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const VITEST_WORKER_MJS: &str = r#"
 import net from "node:net";
@@ -143,7 +148,7 @@ impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
             runner: RunnerKind::Vitest,
-            timeout: Duration::from_secs(90),
+            timeout: Duration::from_secs(180),
         }
     }
 }
@@ -158,11 +163,9 @@ pub struct SpecRunOutcome {
 enum RunnerBackend {
     Vitest {
         sock_path: PathBuf,
-        child: Child,
+        child: Option<Child>,
     },
-    Bun {
-        meta: WorkspaceTestMeta,
-    },
+    Bun { meta: WorkspaceTestMeta },
     Jest,
     Custom {
         command: String,
@@ -176,6 +179,7 @@ pub struct SlotWorker {
     pub db_path: PathBuf,
     pub base_head: String,
     pub dirty_paths: Vec<PathBuf>,
+    node_modules_stamp: Option<String>,
     timeout: Duration,
     _lock_file: File,
     backend: RunnerBackend,
@@ -231,6 +235,9 @@ impl SlotWorker {
         let db_path = repo_dir.join("data/slot_test.sqlite");
         let _ = fs::remove_file(&db_path);
 
+        let lock_sha = compute_lockfile_hash(live_repo);
+        let node_modules_stamp = compute_node_modules_stamp(live_repo, &lock_sha);
+
         let backend = match &options.runner {
             RunnerKind::Bun => RunnerBackend::Bun { meta: meta.clone() },
             RunnerKind::Jest => RunnerBackend::Jest,
@@ -238,9 +245,19 @@ impl SlotWorker {
                 command: command.clone(),
             },
             RunnerKind::Vitest => {
-                let (sock_path, child) =
-                    spawn_vitest_process(&slot_dir, &repo_dir, &db_path, slot_id)?;
-                RunnerBackend::Vitest { sock_path, child }
+                if repo_dir.join("node_modules").exists() {
+                    let (sock_path, child) =
+                        spawn_vitest_process(&slot_dir, &repo_dir, &db_path, slot_id)?;
+                    RunnerBackend::Vitest {
+                        sock_path,
+                        child: Some(child),
+                    }
+                } else {
+                    RunnerBackend::Vitest {
+                        sock_path: slot_dir.join("v.sock"),
+                        child: None,
+                    }
+                }
             }
         };
 
@@ -260,6 +277,7 @@ impl SlotWorker {
             db_path,
             base_head: head_commit_sha(live_repo),
             dirty_paths: initial_dirty,
+            node_modules_stamp,
             timeout: options.timeout,
             _lock_file: lock_file,
             backend,
@@ -268,18 +286,62 @@ impl SlotWorker {
 
     fn restart_vitest_worker(&mut self) -> Result<(), String> {
         if let RunnerBackend::Vitest { sock_path, child } = &mut self.backend {
-            kill_child_process_group(child);
+            if let Some(c) = child.as_mut() {
+                kill_child_process_group(c);
+            }
             let _ = fs::remove_file(sock_path);
         }
         let (sock_path, child) =
             spawn_vitest_process(&self.slot_dir, &self.repo_dir, &self.db_path, self.slot_id)?;
-        self.backend = RunnerBackend::Vitest { sock_path, child };
+        self.backend = RunnerBackend::Vitest {
+            sock_path,
+            child: Some(child),
+        };
         Ok(())
     }
 
-    /// Resets any prior dirty files on this slot, syncs uncommitted `live_dirty` paths from `live_repo`
-    /// (so chained uncommitted `tx_apply` calls never drift across `slot_0..slot_k`), applies candidate
-    /// writes + deletions, resets SQLite fixture, and returns invalidated relative paths.
+    /// Re-clones root and workspace `node_modules` into this slot when `node_modules` appears
+    /// after slot creation or its install/lockfile fingerprint changes.
+    pub fn sync_node_modules_if_needed(
+        &mut self,
+        live_repo: &Path,
+        lockfile_sha: &str,
+    ) -> Result<bool, String> {
+        let Some(live_stamp) = compute_node_modules_stamp(live_repo, lockfile_sha) else {
+            return Ok(false);
+        };
+        if self.repo_dir.join("node_modules").exists()
+            && self.node_modules_stamp.as_deref() == Some(live_stamp.as_str())
+        {
+            return Ok(false);
+        }
+
+        clone_node_modules_cow(live_repo, &self.repo_dir, &self.slot_dir, "root")?;
+        for pkg_dir in discover_workspace_packages(live_repo) {
+            let Ok(rel_pkg) = pkg_dir.strip_prefix(live_repo) else {
+                continue;
+            };
+            let src_pkg_nm = pkg_dir.join("node_modules");
+            let dst_pkg_nm = self.repo_dir.join(rel_pkg).join("node_modules");
+            if src_pkg_nm.exists() || src_pkg_nm.is_symlink() {
+                let tag = rel_pkg.to_string_lossy().replace(['/', '\\'], "_");
+                clone_node_modules_cow(&pkg_dir, &self.repo_dir.join(rel_pkg), &self.slot_dir, &tag)?;
+            } else if dst_pkg_nm.exists() || dst_pkg_nm.is_symlink() {
+                let _ = move_aside_or_remove(&dst_pkg_nm, &self.slot_dir, "ws_rm");
+            }
+        }
+
+        self.node_modules_stamp = Some(live_stamp);
+        if matches!(self.backend, RunnerBackend::Vitest { child: Some(_), .. }) {
+            let _ = self.restart_vitest_worker();
+        }
+        Ok(true)
+    }
+
+    /// Resets any prior dirty files on this slot, syncs `node_modules` if installed/updated after
+    /// slot boot, syncs uncommitted `live_dirty` paths from `live_repo` (so chained uncommitted
+    /// `tx_apply` calls never drift across `slot_0..slot_k`), applies candidate writes + deletions,
+    /// resets SQLite fixture, and returns invalidated relative paths.
     pub fn stage_mutations(
         &mut self,
         live_repo: &Path,
@@ -294,6 +356,9 @@ impl SlotWorker {
                 inv.push(s);
             }
         }
+
+        let lockfile_sha = compute_lockfile_hash(live_repo);
+        let nm_synced = self.sync_node_modules_if_needed(live_repo, &lockfile_sha)?;
 
         let current_head = head_commit_sha(live_repo);
         if current_head != self.base_head {
@@ -314,6 +379,9 @@ impl SlotWorker {
                 }
                 push_inv(&mut invalidated, &prev);
             }
+        }
+        if nm_synced {
+            push_inv(&mut invalidated, Path::new("node_modules"));
         }
 
         // Sync uncommitted dirty/deleted paths from `live_repo` so every slot mirrors live working tree
@@ -391,10 +459,11 @@ impl SlotWorker {
         }
     }
 
-    pub fn run_specs(
+    pub fn run_specs_with_scope(
         &mut self,
         invalidated: &[String],
         affected_specs: &[String],
+        run_all_suites: bool,
     ) -> Result<SpecRunOutcome, String> {
         // Filter out any test file that was itself deleted in this transaction
         let active_specs: Vec<String> = affected_specs
@@ -411,6 +480,10 @@ impl SlotWorker {
             });
         }
 
+        // Acquire the machine-wide CPU permit BEFORE starting any worker timeout so
+        // queued worktrees wait without prematurely burning their test deadline.
+        let permit = crate::governor::acquire_for_specs(active_specs.len(), run_all_suites);
+
         if let RunnerBackend::Vitest { sock_path, .. } = &self.backend {
             let sock = sock_path.clone();
             return self.run_vitest_specs(&sock, invalidated, &active_specs);
@@ -418,9 +491,13 @@ impl SlotWorker {
 
         match &self.backend {
             RunnerBackend::Vitest { .. } => unreachable!(),
-            RunnerBackend::Bun { meta } => {
-                run_bun_specs(&self.repo_dir, meta, &active_specs, self.timeout)
-            }
+            RunnerBackend::Bun { meta } => run_bun_specs(
+                &self.repo_dir,
+                meta,
+                &active_specs,
+                self.timeout,
+                permit.parallelism(),
+            ),
             RunnerBackend::Jest => run_jest_specs(&self.repo_dir, &active_specs, self.timeout),
             RunnerBackend::Custom { command } => {
                 run_custom_specs(&self.repo_dir, command, &active_specs, self.timeout)
@@ -434,15 +511,26 @@ impl SlotWorker {
         invalidated: &[String],
         active_specs: &[String],
     ) -> Result<SpecRunOutcome, String> {
-        let mut stream = match UnixStream::connect(initial_sock) {
-            Ok(s) => s,
-            Err(_) => {
-                self.restart_vitest_worker()?;
-                let new_sock = match &self.backend {
-                    RunnerBackend::Vitest { sock_path, .. } => sock_path.clone(),
-                    _ => unreachable!(),
-                };
-                UnixStream::connect(&new_sock).map_err(|e| format!("slot socket connect: {e}"))?
+        let need_spawn = matches!(&self.backend, RunnerBackend::Vitest { child: None, .. });
+        let mut stream = if need_spawn {
+            self.restart_vitest_worker()?;
+            let new_sock = match &self.backend {
+                RunnerBackend::Vitest { sock_path, .. } => sock_path.clone(),
+                _ => unreachable!(),
+            };
+            UnixStream::connect(&new_sock).map_err(|e| format!("slot socket connect: {e}"))?
+        } else {
+            match UnixStream::connect(initial_sock) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.restart_vitest_worker()?;
+                    let new_sock = match &self.backend {
+                        RunnerBackend::Vitest { sock_path, .. } => sock_path.clone(),
+                        _ => unreachable!(),
+                    };
+                    UnixStream::connect(&new_sock)
+                        .map_err(|e| format!("slot socket connect: {e}"))?
+                }
             }
         };
 
@@ -520,10 +608,13 @@ impl SlotWorker {
 impl Drop for SlotWorker {
     fn drop(&mut self) {
         if let RunnerBackend::Vitest { sock_path, child } = &mut self.backend {
-            if let Ok(mut stream) = UnixStream::connect(sock_path) {
-                let _ = writeln!(stream, r#"{{"cmd":"shutdown"}}"#);
+            if let Some(c) = child.as_mut() {
+                if let Ok(mut stream) = UnixStream::connect(&*sock_path) {
+                    let _ = writeln!(stream, r#"{{"cmd":"shutdown"}}"#);
+                }
+                kill_child_process_group(c);
             }
-            kill_child_process_group(child);
+            let _ = fs::remove_file(&*sock_path);
         }
     }
 }
@@ -807,14 +898,16 @@ fn run_custom_specs(
 
 /// Executes `bun test` runs matching `sovereign-decks/scripts/run-tests.ts`:
 /// - Strips `GIT_*` env vars and forces `NODE_ENV=test`.
-/// - Runs sub-workspace `bunfig.toml` suites (e.g. `apps/web`) from their own `cwd` (`happy-dom`).
-/// - Spawns every `*.isolated.ts` suite in its OWN fresh isolated process (bounded-parallel up to 6
-///   concurrent processes), reading `--preload` rules directly from `scripts/run-tests.ts`'s `PRELOAD`.
+/// - Runs sub-workspace `bunfig.toml` suites (e.g. `apps/web`) from their own `cwd` (`happy-dom`),
+///   sharded into chunks of 16 specs so full-suite runs parallelize instead of timing out serially.
+/// - Spawns every `*.isolated.ts` suite in its OWN fresh isolated process with work-stealing
+///   concurrency bounded by the governor's CPU permit, reading `--preload` rules from `PRELOAD`.
 fn run_bun_specs(
     slot_repo: &Path,
     meta: &WorkspaceTestMeta,
     specs: &[String],
     timeout: Duration,
+    max_parallel: usize,
 ) -> Result<SpecRunOutcome, String> {
     #[derive(Clone)]
     struct BunJob {
@@ -823,7 +916,7 @@ fn run_bun_specs(
         args: Vec<String>,
     }
 
-    let timeout_ms_str = timeout.as_millis().max(1000).to_string();
+    let timeout_ms_str = timeout.as_millis().clamp(1000, 90_000).to_string();
     let mut jobs: Vec<BunJob> = Vec::new();
     let mut isolated = Vec::new();
     let mut by_sub_ws: std::collections::BTreeMap<String, Vec<String>> =
@@ -863,17 +956,26 @@ fn run_bun_specs(
     }
 
     for (ws, ws_specs) in by_sub_ws {
-        let mut args = vec![
-            "test".to_string(),
-            "--timeout".to_string(),
-            timeout_ms_str.clone(),
-        ];
-        args.extend(ws_specs);
-        jobs.push(BunJob {
-            label: format!("{ws} suite"),
-            cwd: slot_repo.join(&ws),
-            args,
-        });
+        let chunks: Vec<&[String]> = ws_specs.chunks(16).collect();
+        let shard_total = chunks.len();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let mut args = vec![
+                "test".to_string(),
+                "--timeout".to_string(),
+                timeout_ms_str.clone(),
+            ];
+            args.extend(chunk.iter().cloned());
+            let label = if shard_total > 1 {
+                format!("{ws} suite ({}/{shard_total})", idx + 1)
+            } else {
+                format!("{ws} suite")
+            };
+            jobs.push(BunJob {
+                label,
+                cwd: slot_repo.join(&ws),
+                args,
+            });
+        }
     }
 
     for iso in isolated {
@@ -893,7 +995,11 @@ fn run_bun_specs(
         }
 
         let needs_preload = meta.preload_map.get(&fname).copied().unwrap_or(false);
-        let mut args = vec!["test".to_string()];
+        let mut args = vec![
+            "test".to_string(),
+            "--timeout".to_string(),
+            timeout_ms_str.clone(),
+        ];
         if needs_preload {
             args.push("--preload".to_string());
             args.push(meta.wasm_preload.clone());
@@ -907,29 +1013,37 @@ fn run_bun_specs(
         });
     }
 
-    // Run isolated & workspace jobs in bounded parallel chunks scaled to host cores so each
-    // isolated suite gets a 100% fresh process (zero WASM mock leakage) without thrashing RAM.
     let mut failures = Vec::new();
     let mut passed_runs = 0usize;
-    let max_parallel = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(6, 12))
-        .unwrap_or(8);
+    let worker_count = max_parallel.clamp(1, 6).min(jobs.len().max(1));
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let jobs_arc = Arc::new(jobs);
 
-    for chunk in jobs.chunks(max_parallel) {
-        let mut handles = Vec::new();
-        for job in chunk.iter().cloned() {
-            handles.push(std::thread::spawn(move || {
+    let mut handles = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let idx_ref = Arc::clone(&next_idx);
+        let jobs_ref = Arc::clone(&jobs_arc);
+        handles.push(std::thread::spawn(move || {
+            let mut local = Vec::with_capacity(jobs_ref.len());
+            loop {
+                let idx = idx_ref.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = jobs_ref.get(idx) else {
+                    break;
+                };
                 let mut cmd = Command::new("bun");
                 cmd.args(&job.args)
                     .current_dir(&job.cwd)
                     .env("NODE_ENV", "test");
                 let res = run_command_with_timeout(cmd, timeout);
-                (job.label, res)
-            }));
-        }
+                local.push((job.label.clone(), res));
+            }
+            local
+        }));
+    }
 
-        for h in handles {
-            let (label, res) = h.join().map_err(|_| "bun test worker panicked".to_string())?;
+    for h in handles {
+        let batch = h.join().map_err(|_| "bun test worker panicked".to_string())?;
+        for (label, res) in batch {
             match res {
                 CommandOutcome::Completed { status, .. } if status.success() => {
                     passed_runs += 1;
@@ -958,6 +1072,103 @@ fn run_bun_specs(
         passed_tests: passed_runs,
         failures,
     })
+}
+
+fn dir_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((mtime, meta.len()))
+}
+
+/// Computes a fast stamp over lockfile hash plus root and workspace `node_modules` mtimes
+/// so daemons and CoW slots detect late `bun install` / `npm install` runs in `<0.5ms`.
+pub fn compute_node_modules_stamp(repo_root: &Path, lockfile_sha: &str) -> Option<String> {
+    let root_nm = repo_root.join("node_modules");
+    if !root_nm.exists() && !root_nm.is_symlink() {
+        return None;
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(lockfile_sha.as_bytes());
+    for probe in [
+        "node_modules",
+        "node_modules/.bin",
+        "node_modules/.bun",
+        "node_modules/.pnpm",
+        "node_modules/.modules.yaml",
+        "node_modules/.package-lock.json",
+    ] {
+        hasher.update(probe.as_bytes());
+        if let Some((mt, sz)) = dir_stamp(&repo_root.join(probe)) {
+            hasher.update(&mt.to_le_bytes());
+            hasher.update(&sz.to_le_bytes());
+        } else {
+            hasher.update(b"missing");
+        }
+    }
+
+    for pkg_dir in discover_workspace_packages(repo_root) {
+        let Ok(rel_pkg) = pkg_dir.strip_prefix(repo_root) else {
+            continue;
+        };
+        hasher.update(rel_pkg.to_string_lossy().as_bytes());
+        let nm = pkg_dir.join("node_modules");
+        if let Some((mt, sz)) = dir_stamp(&nm) {
+            hasher.update(&mt.to_le_bytes());
+            hasher.update(&sz.to_le_bytes());
+            if let Some((bmt, bsz)) = dir_stamp(&nm.join(".bin")) {
+                hasher.update(&bmt.to_le_bytes());
+                hasher.update(&bsz.to_le_bytes());
+            }
+        } else {
+            hasher.update(b"missing");
+        }
+    }
+
+    Some(hasher.finalize().to_hex()[..16].to_string())
+}
+
+fn move_aside_or_remove(target: &Path, slot_dir: &Path, tag: &str) -> Result<(), String> {
+    if !target.exists() && !target.is_symlink() {
+        return Ok(());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let trash = slot_dir.join(format!("nm.stale.{tag}.{nanos}"));
+    if fs::rename(target, &trash).is_ok() {
+        std::thread::spawn(move || {
+            let _ = fs::remove_dir_all(&trash);
+        });
+        return Ok(());
+    }
+    if target.is_dir() && !target.is_symlink() {
+        fs::remove_dir_all(target).map_err(|e| e.to_string())
+    } else {
+        fs::remove_file(target).map_err(|e| e.to_string())
+    }
+}
+
+fn clone_node_modules_cow(
+    src_pkg_dir: &Path,
+    dst_pkg_dir: &Path,
+    slot_dir: &Path,
+    tag: &str,
+) -> Result<(), String> {
+    let src_nm = src_pkg_dir.join("node_modules");
+    if !src_nm.exists() && !src_nm.is_symlink() {
+        return Ok(());
+    }
+    let dst_nm = dst_pkg_dir.join("node_modules");
+    move_aside_or_remove(&dst_nm, slot_dir, tag)?;
+    clone_path_cow(&src_nm, &dst_nm)
+        .map_err(|e| format!("failed to CoW clone {}: {e}", dst_nm.display()))
 }
 
 fn sync_source_tree_cow(
@@ -999,6 +1210,7 @@ fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
 pub struct SlotPool {
     slots: Mutex<Vec<SlotWorker>>,
     cv: Condvar,
+    shutting_down: AtomicBool,
 }
 
 pub struct SlotGuard<'a> {
@@ -1022,6 +1234,10 @@ impl<'a> std::ops::DerefMut for SlotGuard<'a> {
 impl<'a> Drop for SlotGuard<'a> {
     fn drop(&mut self) {
         if let Some(w) = self.worker.take() {
+            if self.pool.shutting_down.load(Ordering::Acquire) {
+                drop(w);
+                return;
+            }
             let mut guard = self.pool.slots.lock().unwrap();
             guard.push(w);
             self.pool.cv.notify_one();
@@ -1057,6 +1273,7 @@ impl SlotPool {
         Ok(Self {
             slots: Mutex::new(workers),
             cv: Condvar::new(),
+            shutting_down: AtomicBool::new(false),
         })
     }
 
@@ -1070,6 +1287,15 @@ impl SlotPool {
             pool: self,
             worker: Some(worker),
         }
+    }
+
+    pub fn shutdown_all(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let workers = {
+            let mut guard = self.slots.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        drop(workers);
     }
 }
 
@@ -1111,7 +1337,7 @@ mod tests {
 
         let t0 = Instant::now();
         let outcome = slot
-            .run_specs(&[], &["src/slow.test.ts".to_string()])
+            .run_specs_with_scope(&[], &["src/slow.test.ts".to_string()], false)
             .unwrap();
         let elapsed = t0.elapsed();
 
@@ -1204,7 +1430,7 @@ mod tests {
         let mut slot = pool.acquire();
 
         let outcome = slot
-            .run_specs(&[], &["src/math.test.js".to_string()])
+            .run_specs_with_scope(&[], &["src/math.test.js".to_string()], false)
             .unwrap();
         assert!(outcome.ok, "unexpected jest failures: {:?}", outcome.failures);
         assert_eq!(outcome.passed_tests, 1);
@@ -1235,7 +1461,9 @@ mod tests {
         let pool = SlotPool::new_with_options(&live_repo, &slots_root, 1, &meta, &opts).unwrap();
         let mut slot = pool.acquire();
 
-        let outcome = slot.run_specs(&[], &["src/a.test.ts".to_string()]).unwrap();
+        let outcome = slot
+            .run_specs_with_scope(&[], &["src/a.test.ts".to_string()], false)
+            .unwrap();
         assert!(
             outcome.ok,
             "unexpected custom runner failures: {:?}",
@@ -1243,6 +1471,70 @@ mod tests {
         );
         assert_eq!(outcome.passed_tests, 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_mutations_syncs_late_node_modules_and_workspace_symlinks() {
+        let dir = make_temp_dir("late_nm");
+        let live_repo = dir.join("live");
+        let slots_root = dir.join("slots");
+        fs::create_dir_all(live_repo.join("server/src")).unwrap();
+        fs::create_dir_all(live_repo.join("server/tests")).unwrap();
+        fs::write(live_repo.join("package.json"), r#"{"workspaces":["server"]}"#).unwrap();
+        fs::write(live_repo.join("server/package.json"), r#"{"name":"@demo/server"}"#).unwrap();
+        fs::write(
+            live_repo.join("server/tests/app.test.ts"),
+            "import { Hono } from 'hono'; if (!Hono) process.exit(1);\n",
+        )
+        .unwrap();
+        let runner_script = live_repo.join("check_nm.sh");
+        fs::write(
+            &runner_script,
+            "#!/bin/sh\n[ -f node_modules/.bun/hono/index.js ] && [ -L server/node_modules/hono ] && [ -f server/node_modules/hono/index.js ]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&runner_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Spawn slot BEFORE `node_modules` exists (simulating `txd init` before `bun install`)
+        let meta = WorkspaceTestMeta::default();
+        let opts = RunnerOptions {
+            runner: RunnerKind::Custom("./check_nm.sh".to_string()),
+            timeout: Duration::from_secs(5),
+        };
+        let pool = SlotPool::new_with_options(&live_repo, &slots_root, 1, &meta, &opts).unwrap();
+        let mut slot = pool.acquire();
+        assert!(!slot.repo_dir.join("node_modules").exists());
+
+        // Simulate `bun install` completing later with relative workspace -> root `.bun` symlinks
+        fs::create_dir_all(live_repo.join("node_modules/.bun/hono")).unwrap();
+        fs::write(
+            live_repo.join("node_modules/.bun/hono/index.js"),
+            "export class Hono {}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(live_repo.join("server/node_modules")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../node_modules/.bun/hono",
+            live_repo.join("server/node_modules/hono"),
+        )
+        .unwrap();
+
+        slot.stage_mutations(&live_repo, None, &[], &[]).unwrap();
+        assert!(slot.repo_dir.join("node_modules/.bun/hono/index.js").is_file());
+        let ws_hono = slot.repo_dir.join("server/node_modules/hono");
+        assert!(fs::symlink_metadata(&ws_hono).unwrap().file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(&ws_hono).unwrap(),
+            PathBuf::from("../../node_modules/.bun/hono")
+        );
+
+        let outcome = slot
+            .run_specs_with_scope(&[], &["server/tests/app.test.ts".to_string()], false)
+            .unwrap();
+        assert!(outcome.ok, "expected late node_modules check to pass: {:?}", outcome.failures);
+
+        drop(slot);
         let _ = fs::remove_dir_all(&dir);
     }
 }

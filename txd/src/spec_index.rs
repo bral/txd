@@ -721,41 +721,32 @@ pub fn compute_impact_plan_with_untracked(
     let mut non_code_packages = BTreeSet::new();
 
     for file in touched_paths {
-        if file.ends_with(".md") || file == ".mcp.json" || file == ".cursor/mcp.json" {
-            continue;
-        }
-        let is_shared_cfg = file == "scripts/run-tests.ts"
-            || meta.preload_files.contains(file)
-            || is_config_filename(file);
-
-        if is_shared_cfg {
+        if is_global_test_escalation_file(file, meta) {
             run_all = true;
             break;
         }
 
-        let matched_pkg = meta
-            .package_affects
-            .keys()
-            .find(|pkg| file.starts_with(&format!("{pkg}/")))
-            .cloned();
+        // Untracked non-code/non-config scratch files (e.g. `s.sh`, `.planning/*`)
+        // cannot be imported by tracked suites and must never trigger a full-repo run.
+        if untracked_paths.contains(file) && !is_indexable_code_file(file) {
+            continue;
+        }
 
-        if !meta.package_affects.is_empty() && matched_pkg.is_none() {
-            // Untracked non-code/non-config scratch files outside packages (e.g. `s.sh`, `.planning/*`)
-            // cannot be imported by tracked suites and must not force a 200+ suite run.
-            if untracked_paths.contains(file) && !is_indexable_code_file(file) {
-                continue;
-            }
-            // Tracked file outside known packages in a multi-package workspace (e.g. lockfile/migrations/hooks)
-            if !file.starts_with("src/") && !file.starts_with("tests/") {
-                run_all = true;
-                break;
-            }
+        if is_repo_hygiene_file(file) {
+            continue;
         }
 
         if is_indexable_code_file(file) {
             code_seeds.push(file.clone());
-        } else if let Some(pkg) = matched_pkg {
-            if let Some(affected_pkgs) = meta.package_affects.get(&pkg) {
+            continue;
+        }
+
+        if let Some(pkg) = meta
+            .package_affects
+            .keys()
+            .find(|pkg| file.starts_with(&format!("{pkg}/")))
+        {
+            if let Some(affected_pkgs) = meta.package_affects.get(pkg) {
                 for ap in affected_pkgs {
                     non_code_packages.insert(ap.clone());
                 }
@@ -786,6 +777,12 @@ pub fn compute_impact_plan_with_untracked(
     }
     let mut spec_set: BTreeSet<String> = specs_vec.drain(..).collect();
     let mut tc_set: BTreeSet<String> = raw_tc_cone.into_iter().collect();
+    for seed in &code_seeds {
+        if is_spec_or_test_file(seed) {
+            spec_set.insert(seed.clone());
+            tc_set.insert(seed.clone());
+        }
+    }
 
     if !non_code_packages.is_empty() {
         for sp in db.all_indexed_specs()? {
@@ -807,12 +804,105 @@ pub fn compute_impact_plan_with_untracked(
     })
 }
 
+fn is_global_test_escalation_file(path: &str, meta: &WorkspaceTestMeta) -> bool {
+    let clean = path.trim_start_matches("./");
+    clean == "scripts/run-tests.ts"
+        || meta
+            .preload_files
+            .iter()
+            .any(|p| p.trim_start_matches("./") == clean)
+        || is_config_filename(clean)
+        || is_js_lockfile(clean)
+}
+
+fn is_js_lockfile(path: &str) -> bool {
+    let base = Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    matches!(
+        base.as_ref(),
+        "bun.lock" | "bun.lockb" | "pnpm-lock.yaml" | "package-lock.json" | "yarn.lock"
+    )
+}
+
+fn is_repo_hygiene_file(path: &str) -> bool {
+    let clean = path.trim_start_matches("./");
+    let base = Path::new(clean)
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    if matches!(
+        base.as_ref(),
+        ".gitignore"
+            | ".gitattributes"
+            | ".gitmodules"
+            | ".editorconfig"
+            | ".nvmrc"
+            | ".node-version"
+            | ".tool-versions"
+            | ".mise.toml"
+            | ".npmrc"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+            | ".mcp.json"
+            | "txd.toml"
+            | "renovate.json"
+            | "biome.json"
+            | "biome.jsonc"
+            | ".oxlintrc.json"
+            | "oxlint.json"
+            | ".dockerignore"
+            | "Makefile"
+            | "justfile"
+    ) || base.starts_with("LICENSE")
+        || base.starts_with("CHANGELOG")
+        || base.starts_with("Dockerfile")
+        || base.starts_with("docker-compose")
+        || base.starts_with(".prettierrc")
+        || base.starts_with("prettier.config.")
+        || base.starts_with("eslint.config.")
+        || base.starts_with(".eslintrc")
+    {
+        return true;
+    }
+
+    if !is_indexable_code_file(clean) {
+        for prefix in [
+            ".husky/",
+            ".github/",
+            ".vscode/",
+            ".cursor/",
+            ".idea/",
+            ".claude/",
+            "docs/",
+            "supabase/",
+            "migrations/",
+        ] {
+            if clean.starts_with(prefix) {
+                return true;
+            }
+        }
+        if matches!(
+            Path::new(clean).extension().and_then(|e| e.to_str()),
+            Some("md" | "mdx" | "txt" | "sql" | "sh" | "toml" | "yml" | "yaml")
+        ) {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn is_indexable_code_file(path: &str) -> bool {
     path.ends_with(".ts")
         || path.ends_with(".tsx")
         || path.ends_with(".js")
         || path.ends_with(".jsx")
         || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
+        || path.ends_with(".mts")
+        || path.ends_with(".cts")
 }
 
 fn is_spec_or_test_file(path: &str) -> bool {
@@ -835,6 +925,7 @@ fn is_config_filename(path: &str) -> bool {
         || base == "pnpm-workspace.yaml"
         || (base.starts_with("tsconfig") && base.ends_with(".json"))
         || base.starts_with("vitest.config.")
+        || base.starts_with("vitest.workspace.")
         || base.starts_with("jest.config.")
 }
 
@@ -858,6 +949,12 @@ fn collect_ts_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io:
             if let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_path_buf());
             }
+        }
+    }
+    if dir == root {
+        let hooks_dir = root.join(".claude/hooks");
+        if hooks_dir.is_dir() {
+            collect_ts_files(root, &hooks_dir, out)?;
         }
     }
     Ok(())
@@ -1688,7 +1785,7 @@ mock.module('../src/lib/jwt', () => ({}))
         assert!(!plan.run_all_suites);
         assert_eq!(plan.affected_specs, vec!["apps/web/src/a.test.ts"]);
 
-        // Tracked root non-package file still triggers `run_all_suites`
+        // Tracked JS lockfile still triggers `run_all_suites`
         let tracked_plan = compute_impact_plan_with_untracked(
             &db,
             &meta,
@@ -1697,6 +1794,70 @@ mock.module('../src/lib/jwt', () => ({}))
         )
         .unwrap();
         assert!(tracked_plan.run_all_suites);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repo_hygiene_commits_short_circuit_to_zero_specs_while_configs_and_claude_hooks_target_accurately()
+    {
+        let (root, gp) = make_temp_repo("hygiene_short_circuit");
+        let repo = &gp.worktree_root;
+        fs::create_dir_all(repo.join("apps/web/src")).unwrap();
+        fs::create_dir_all(repo.join(".claude/hooks")).unwrap();
+        fs::write(repo.join("package.json"), r#"{"workspaces":["apps/*"]}"#).unwrap();
+        fs::write(repo.join("apps/web/package.json"), r#"{"name":"@demo/web"}"#).unwrap();
+        fs::write(repo.join("apps/web/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(
+            repo.join("apps/web/src/a.test.ts"),
+            "import { a } from './a'; it('ok', () => expect(a).toBe(1));\n",
+        )
+        .unwrap();
+        fs::write(repo.join(".claude/hooks/guard.ts"), "export const ok = true;\n").unwrap();
+        fs::write(
+            repo.join(".claude/hooks/guard.test.ts"),
+            "import { ok } from './guard'; it('ok', () => expect(ok).toBe(true));\n",
+        )
+        .unwrap();
+
+        let db = StateDb::open(&gp).unwrap();
+        index_repository(repo, &db).unwrap();
+        let mut meta = discover_workspace_meta(repo);
+        meta.preload_files = vec!["apps/web/tests/setup.ts".to_string()];
+
+        // Hygiene files return zero affected specs and do NOT escalate to full-repo run.
+        let hygiene = compute_impact_plan(
+            &db,
+            &meta,
+            &[
+                ".gitignore".to_string(),
+                ".husky/pre-commit".to_string(),
+                ".github/workflows/ci.yml".to_string(),
+                "supabase/migrations/01.sql".to_string(),
+                "README.md".to_string(),
+                "txd.toml".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(!hygiene.run_all_suites);
+        assert!(hygiene.affected_specs.is_empty());
+
+        // .claude/hooks TS files index and trigger only their affected tests.
+        let hooks = compute_impact_plan(&db, &meta, &[".claude/hooks/guard.ts".to_string()]).unwrap();
+        assert!(!hooks.run_all_suites);
+        assert_eq!(hooks.affected_specs, vec![".claude/hooks/guard.test.ts"]);
+
+        // Global test/dependency files still trigger full suite.
+        for cfg in [
+            "package.json",
+            "bun.lock",
+            "tsconfig.json",
+            "bunfig.toml",
+            "apps/web/tests/setup.ts",
+        ] {
+            let esc = compute_impact_plan(&db, &meta, &[cfg.to_string()]).unwrap();
+            assert!(esc.run_all_suites, "expected escalation for {cfg}");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

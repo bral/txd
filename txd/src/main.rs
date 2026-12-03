@@ -5,6 +5,7 @@ mod cow;
 mod daemon;
 mod db;
 mod git_tree;
+mod governor;
 mod invariants;
 mod mcp;
 mod spec_index;
@@ -30,18 +31,14 @@ fn main() {
 
 fn try_main() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        print_usage();
+    if let Some(help_text) = dispatch_help_if_requested(&args)? {
+        println!("{help_text}");
         return Ok(());
     }
 
     let subcmd = args[1].as_str();
 
     match subcmd {
-        "-h" | "--help" => {
-            print_usage();
-            return Ok(());
-        }
         "-V" | "--version" => {
             println!("txd {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -102,6 +99,7 @@ fn try_main() -> Result<(), String> {
                 cursor: has_flag(&args[2..], "--cursor"),
                 claude: has_flag(&args[2..], "--claude"),
                 codex: has_flag(&args[2..], "--codex"),
+                antigravity: has_flag(&args[2..], "--antigravity"),
                 hooks: has_flag(&args[2..], "--hooks"),
                 write: has_flag(&args[2..], "--write"),
             };
@@ -208,11 +206,132 @@ fn try_main() -> Result<(), String> {
             mcp::run_mcp_stdio(&git_paths.worktree_root)?;
         }
         _ => {
-            print_usage();
+            eprintln!("{}", general_usage_text());
             return Err(format!("unknown subcommand: {subcmd}"));
         }
     }
     Ok(())
+}
+
+fn dispatch_help_if_requested(args: &[String]) -> Result<Option<String>, String> {
+    if args.len() < 2 {
+        return Ok(Some(general_usage_text()));
+    }
+    let subcmd = args[1].as_str();
+    if matches!(subcmd, "-h" | "--help") {
+        return Ok(Some(general_usage_text()));
+    }
+    if subcmd == "help" {
+        if let Some(target) = args.get(2) {
+            if let Some(msg) = subcommand_usage_text(target) {
+                return Ok(Some(msg.to_string()));
+            }
+            return Err(format!("unknown subcommand: {target}"));
+        }
+        return Ok(Some(general_usage_text()));
+    }
+    if has_help_flag(&args[2..]) {
+        if let Some(msg) = subcommand_usage_text(subcmd) {
+            return Ok(Some(msg.to_string()));
+        }
+        return Err(format!("unknown subcommand: {subcmd}"));
+    }
+    Ok(None)
+}
+
+fn has_help_flag(args: &[String]) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "--json",
+        "--message",
+        "--branch",
+        "--repo",
+        "--stage",
+        "--agent-id",
+        "--slots",
+        "--agents",
+    ];
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if cur == "--" {
+            break;
+        }
+        if cur == "-h" || cur == "--help" {
+            return true;
+        }
+        if VALUE_FLAGS.contains(&cur) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn subcommand_usage_text(subcmd: &str) -> Option<&'static str> {
+    match subcmd {
+        "init" => Some(
+            "txd init — Index graph, install stealth shims, and wire MCP / Git hooks\n\
+Usage: txd init [--mcp] [--cursor] [--claude] [--codex] [--antigravity] [--hooks] [--write] [--repo <dir>]",
+        ),
+        "doctor" => Some(
+            "txd doctor — Check CoW filesystem, Node/tsserver, linters, runner, MCP & active hooks\n\
+Usage: txd doctor [--json] [--repo <dir>]",
+        ),
+        "verify" => Some(
+            "txd verify — Verify uncommitted or staged edits inside an isolated CoW slot and mint receipts\n\
+Usage: txd verify [--staged] [--json] [--repo <dir>]",
+        ),
+        "status" => Some(
+            "txd status — Inspect daemon state, receipts, and cumulative saved-time metrics\n\
+Usage: txd status [--json] [--repo <dir>]",
+        ),
+        "daemon" => Some(
+            "txd daemon — Run the repository background transaction daemon\n\
+Usage: txd daemon [--repo <dir>] [--slots <N>]",
+        ),
+        "prepare" => Some(
+            "txd prepare — Return file contents, callers, exported symbols, affected specs & invariants\n\
+Usage: txd prepare <rel_path>... [--repo <dir>]",
+        ),
+        "apply" => Some(
+            "txd apply — Validate patches/writes/deletes inside a CoW slot and promote or commit\n\
+Usage: txd apply --json '<edits>' [--dry-run] [--branch <name>] [--message <msg>] [--agent-id <id>] [--repo <dir>]",
+        ),
+        "check-receipt" => Some(
+            "txd check-receipt — Exit 0 if a TreeSHA has a verified receipt for --stage\n\
+Usage: txd check-receipt <tree_sha> [--stage <stage>] [--repo <dir>]",
+        ),
+        "verified-stages" => Some(
+            "txd verified-stages — Print comma-separated verified stages for a TreeSHA\n\
+Usage: txd verified-stages <tree_sha> [--repo <dir>]",
+        ),
+        "clean" => Some(
+            "txd clean — Stop daemon(s) and remove cached CoW slot directories\n\
+Usage: txd clean [--all] [--repo <dir>]",
+        ),
+        "uninstall" => Some(
+            "txd uninstall — Stop repo daemon and remove slots, graph DB, and stealth .git/info/txd files\n\
+Usage: txd uninstall [--repo <dir>]",
+        ),
+        "mcp" => Some(
+            "txd mcp — Run MCP stdio server (2024-11-05 JSON-RPC 2.0, auto-binds from cwd)\n\
+Usage: txd mcp [--repo <dir>]",
+        ),
+        "bench" => Some(
+            "txd bench — Run full CoW benchmark and adversarial verification suite\n\
+Usage: txd bench [--repo <dir>]",
+        ),
+        "swarm" => Some(
+            "txd swarm — Stress test concurrent agent execution across bounded CoW slots\n\
+Usage: txd swarm [--repo <dir>] [--agents <N>] [--slots <K>]",
+        ),
+        "shutdown" => Some(
+            "txd shutdown — Stop the active daemon for a repository cleanly\n\
+Usage: txd shutdown [--repo <dir>]",
+        ),
+        _ => None,
+    }
 }
 
 fn parse_raw_repo_dir(args: &[String]) -> Result<PathBuf, String> {
@@ -258,11 +377,11 @@ fn positional_args(args: &[String]) -> Vec<String> {
     out
 }
 
-fn print_usage() {
-    eprintln!(
+fn general_usage_text() -> String {
+    format!(
         "txd v{} — Zero-Bounce Agentic Transaction Engine & CoW Slot Governor
 Usage:
-  txd init            [--mcp] [--cursor] [--claude] [--codex] [--hooks] [--write] [--repo <dir>]
+  txd init            [--mcp] [--cursor] [--claude] [--codex] [--antigravity] [--hooks] [--write] [--repo <dir>]
   txd doctor          [--json] [--repo <dir>]
   txd verify          [--staged] [--json] [--repo <dir>]
   txd status          [--json] [--repo <dir>]
@@ -276,7 +395,66 @@ Usage:
   txd mcp             [--repo <dir>]   (auto-detects active git worktree from cwd)
   txd bench           [--repo <dir>]
   txd swarm           [--repo <dir>] [--agents <N>] [--slots <K>]
-  txd shutdown        [--repo <dir>]",
+  txd shutdown        [--repo <dir>]
+  txd help            [<subcommand>]",
         env!("CARGO_PKG_VERSION")
-    );
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn subcommand_help_short_circuits_before_git_or_daemon_dispatch() {
+        for subcmd in [
+            "init", "verify", "apply", "prepare", "daemon", "swarm", "bench", "clean", "doctor",
+        ] {
+            let out = dispatch_help_if_requested(&vec_args(&["txd", subcmd, "--help"]))
+                .unwrap()
+                .expect("expected help text");
+            assert!(out.contains(subcmd), "help output missing {subcmd}: {out}");
+
+            let short = dispatch_help_if_requested(&vec_args(&["txd", subcmd, "-h"]))
+                .unwrap()
+                .expect("expected -h text");
+            assert_eq!(short, out);
+        }
+
+        let help_sub = dispatch_help_if_requested(&vec_args(&["txd", "help", "verify"]))
+            .unwrap()
+            .expect("expected help subcommand text");
+        assert!(help_sub.contains("--staged"));
+
+        assert!(
+            dispatch_help_if_requested(&vec_args(&["txd", "nonexistent", "--help"])).is_err()
+        );
+    }
+
+    #[test]
+    fn value_flags_do_not_misinterpret_flag_values_as_help() {
+        let out = dispatch_help_if_requested(&vec_args(&[
+            "txd",
+            "apply",
+            "--message",
+            "--help",
+            "--json",
+            "[]",
+        ]))
+        .unwrap();
+        assert!(out.is_none());
+
+        let out_short = dispatch_help_if_requested(&vec_args(&[
+            "txd",
+            "verify",
+            "--repo",
+            "-h",
+        ]))
+        .unwrap();
+        assert!(out_short.is_none());
+    }
 }

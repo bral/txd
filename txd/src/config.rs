@@ -25,7 +25,7 @@ impl Default for DaemonConfig {
         Self {
             slots: None,
             idle_timeout_secs: 1800,
-            test_timeout_secs: 90,
+            test_timeout_secs: 180,
         }
     }
 }
@@ -160,7 +160,7 @@ mod tests {
         let cfg = RepoConfig::load(&gp);
         assert_eq!(cfg.daemon.slots, None);
         assert_eq!(cfg.daemon.idle_timeout_secs, 1800);
-        assert_eq!(cfg.daemon.test_timeout_secs, 90);
+        assert_eq!(cfg.daemon.test_timeout_secs, 180);
         assert_eq!(cfg.lint.biome, None);
         assert_eq!(cfg.lint.prettier, None);
         assert_eq!(cfg.lint.oxlint, None);
@@ -252,7 +252,7 @@ command = "npm test -- {specs}"
 
         let cfg = RepoConfig::load(&gp);
         assert_eq!(cfg.daemon.slots, Some(3));
-        assert_eq!(cfg.daemon.test_timeout_secs, 90);
+        assert_eq!(cfg.daemon.test_timeout_secs, 180);
 
         fs::write(gp.worktree_root.join("txd.toml"), "invalid = [unclosed").unwrap();
         let cfg2 = RepoConfig::load(&gp);

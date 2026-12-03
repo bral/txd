@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -20,6 +21,8 @@ pub struct WarmTsServer {
     repo_root: PathBuf,
     scopes: Vec<TsconfigScope>,
     workspace_only_typecheck: bool,
+    pending_seeds: Vec<(String, PathBuf)>,
+    bootstrapped_web_typegen: bool,
     anchor_files: BTreeSet<String>,
     disk_sync_cache: BTreeMap<PathBuf, Option<(u128, u64)>>,
     child: Child,
@@ -29,6 +32,10 @@ pub struct WarmTsServer {
 }
 
 impl WarmTsServer {
+    pub fn has_tsserver(repo_root: &Path) -> bool {
+        find_tsserver_js(repo_root).is_some()
+    }
+
     /// Spawns a warm `tsserver` when TypeScript is installed in the repository, returning `None`
     /// cleanly on JS-only repositories without TypeScript.
     pub fn try_spawn_and_warm(repo_root: &Path) -> Option<Self> {
@@ -46,15 +53,16 @@ impl WarmTsServer {
         let tsserver = find_tsserver_js(repo_root)
             .ok_or_else(|| format!("tsserver.js not found under {}", repo_root.display()))?;
 
-        bootstrap_missing_gitignored_typegen(repo_root);
-
         let mut child = Command::new("node")
             .arg(&tsserver)
             .arg("--disableAutomaticTypingAcquisition")
+            .arg("--suppressDiagnosticEvents")
+            .arg("--useSingleInferredProject")
             .current_dir(repo_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
             .map_err(|e| format!("failed to spawn tsserver: {e}"))?;
 
@@ -62,41 +70,69 @@ impl WarmTsServer {
         let stdout = child.stdout.take().ok_or("missing tsserver stdout")?;
         let workspace_only_typecheck = is_workspace_filtered_typecheck(repo_root);
         let scopes = load_tsconfig_scopes_filtered(repo_root, workspace_only_typecheck);
-        let mut srv = Self {
+        // Discover one candidate anchor per `tsconfig.json`, but open them lazily per touched
+        // workspace so cold/multi-worktree daemons don't load unused TypeCheckers upfront.
+        let pending_seeds = discover_seed_entries_per_tsconfig(repo_root, workspace_only_typecheck);
+
+        Ok(Self {
             repo_root: repo_root.to_path_buf(),
             scopes,
             workspace_only_typecheck,
+            pending_seeds,
+            bootstrapped_web_typegen: false,
             anchor_files: BTreeSet::new(),
             disk_sync_cache: BTreeMap::new(),
             child,
             stdin,
             reader: BufReader::new(stdout),
             seq: 0,
-        };
+        })
+    }
 
-        // Keep ONE anchor file per workspace `tsconfig.json` permanently open so `tsserver`
-        // never garbage-collects `ConfiguredProject`s + `TypeChecker`s between transactions.
-        let seeds = discover_seed_files_per_tsconfig(repo_root, workspace_only_typecheck);
-        if !seeds.is_empty() {
-            let mut open_args = Vec::with_capacity(seeds.len());
-            let mut warm_calls = Vec::with_capacity(seeds.len());
-            for p in &seeds {
-                let abs_s = p.to_string_lossy().to_string();
-                srv.anchor_files.insert(abs_s.clone());
-                open_args.push(json!({
-                    "file": abs_s,
-                    "scriptKindName": script_kind_for_path(p)
-                }));
-                warm_calls.push((
-                    "semanticDiagnosticsSync",
-                    json!({ "file": p.to_string_lossy() }),
-                ));
+    pub fn warm_for_paths(&mut self, rel_paths: &[String]) {
+        let _ = self.ensure_anchors_for_rel_paths(rel_paths);
+    }
+
+    fn ensure_anchors_for_rel_paths(&mut self, rel_paths: &[String]) -> Result<(), String> {
+        let mut to_open = Vec::new();
+        for rel in rel_paths {
+            let Some(pos) = self
+                .pending_seeds
+                .iter()
+                .position(|(prefix, _)| prefix.is_empty() || rel.starts_with(prefix.as_str()))
+            else {
+                continue;
+            };
+            let (prefix, seed) = self.pending_seeds.remove(pos);
+            if prefix == "apps/web/" && !self.bootstrapped_web_typegen {
+                self.bootstrapped_web_typegen = true;
+                bootstrap_missing_gitignored_typegen(&self.repo_root);
             }
-            let _ = srv.request("updateOpen", json!({ "openFiles": open_args }));
-            let _ = srv.request_batch(&warm_calls);
+            if !to_open.contains(&seed) {
+                to_open.push(seed);
+            }
+        }
+        if to_open.is_empty() {
+            return Ok(());
         }
 
-        Ok(srv)
+        let mut open_args = Vec::with_capacity(to_open.len());
+        let mut warm_calls = Vec::with_capacity(to_open.len());
+        for p in &to_open {
+            let abs_s = p.to_string_lossy().to_string();
+            self.anchor_files.insert(abs_s.clone());
+            open_args.push(json!({
+                "file": abs_s,
+                "scriptKindName": script_kind_for_path(p)
+            }));
+            warm_calls.push((
+                "semanticDiagnosticsSync",
+                json!({ "file": p.to_string_lossy() }),
+            ));
+        }
+        self.request("updateOpen", json!({ "openFiles": open_args }))?;
+        let _ = self.request_batch(&warm_calls)?;
+        Ok(())
     }
 
     /// Evaluates candidate edits, renames, and deletions purely in tsserver RAM across both
@@ -238,6 +274,16 @@ impl WarmTsServer {
         if check_targets.is_empty() {
             return Ok(Vec::new());
         }
+
+        let mut anchor_rels: Vec<String> =
+            check_targets.iter().map(|(rel, _)| rel.clone()).collect();
+        for (rel, _) in generated_overrides {
+            anchor_rels.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+        for del in deleted_rel_paths {
+            anchor_rels.push(del.to_string_lossy().replace('\\', "/"));
+        }
+        self.ensure_anchors_for_rel_paths(&anchor_rels)?;
 
         if !closed_before.is_empty() {
             self.request("updateOpen", json!({ "closedFiles": closed_before }))?;
@@ -519,6 +565,12 @@ fn is_tsserver_transport_error(err: &str) -> bool {
 
 impl Drop for WarmTsServer {
     fn drop(&mut self) {
+        let pid = self.child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -743,22 +795,33 @@ fn find_tsserver_js(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn discover_seed_files_per_tsconfig(
+fn discover_seed_entries_per_tsconfig(
     repo_root: &Path,
     workspace_only_typecheck: bool,
-) -> Vec<PathBuf> {
-    let mut seeds = Vec::new();
+) -> Vec<(String, PathBuf)> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_seeds: Vec<PathBuf> = Vec::new();
     for dir in tsconfig_dirs_for_repo(repo_root) {
-        if workspace_only_typecheck && dir == repo_root {
+        let rel_dir_prefix = dir
+            .strip_prefix(repo_root)
+            .ok()
+            .map(|p| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                if s.is_empty() { s } else { format!("{s}/") }
+            })
+            .unwrap_or_default();
+        if workspace_only_typecheck && rel_dir_prefix.is_empty() {
             continue;
         }
         if let Some(seed) = walk_for_first_ts(&dir, repo_root) {
-            if !seeds.contains(&seed) {
-                seeds.push(seed);
+            if !seen_seeds.contains(&seed) {
+                seen_seeds.push(seed.clone());
+                entries.push((rel_dir_prefix, seed));
             }
         }
     }
-    seeds
+    entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    entries
 }
 
 fn walk_for_first_ts(dir: &Path, repo_root: &Path) -> Option<PathBuf> {
@@ -1310,6 +1373,67 @@ rl.on("line", (line) => {
         assert!(srv.workspace_only_typecheck);
         assert!(srv.is_included_in_nearest_tsconfig("packages/pkg-a/src/index.ts"));
         assert!(!srv.is_included_in_nearest_tsconfig("scripts/tool.test.ts"));
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_tsconfig_anchoring_opens_only_touched_workspace_project() {
+        let dir = make_temp_dir("lazy_anchors");
+        fs::create_dir_all(dir.join("packages/pkg-a/src")).unwrap();
+        fs::create_dir_all(dir.join("packages/pkg-b/src")).unwrap();
+        fs::write(dir.join("package.json"), r#"{"workspaces":["packages/*"]}"#).unwrap();
+        fs::write(
+            dir.join("packages/pkg-a/tsconfig.json"),
+            r#"{"include":["src/**/*.ts"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("packages/pkg-b/tsconfig.json"),
+            r#"{"include":["src/**/*.ts"]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("packages/pkg-a/src/index.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.join("packages/pkg-b/src/index.ts"), "export const b = 1;\n").unwrap();
+
+        let tsserver = dir.join("node_modules/typescript/lib/tsserver.js");
+        fs::create_dir_all(tsserver.parent().unwrap()).unwrap();
+        fs::write(
+            &tsserver,
+            r#"
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ type: "response", request_seq: req.seq, success: true, body: [] }) + "\n");
+});
+"#,
+        )
+        .unwrap();
+
+        let mut srv = WarmTsServer::spawn_and_warm(&dir).unwrap();
+        // Zero projects pinned at cold boot.
+        assert!(srv.anchor_files.is_empty());
+        assert_eq!(srv.pending_seeds.len(), 2);
+
+        let diags = srv
+            .check_in_memory(
+                &[(
+                    PathBuf::from("packages/pkg-a/src/index.ts"),
+                    "export const a = 2;\n".to_string(),
+                )],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert!(diags.is_empty());
+        assert_eq!(srv.anchor_files.len(), 1);
+        assert!(srv.anchor_files.iter().any(|p| p.ends_with("packages/pkg-a/src/index.ts")));
+        assert_eq!(srv.pending_seeds.len(), 1);
+        assert_eq!(srv.pending_seeds[0].0, "packages/pkg-b/");
 
         drop(srv);
         let _ = fs::remove_dir_all(&dir);
