@@ -419,6 +419,25 @@ impl SlotWorker {
             let _ = fs::remove_file(&self.db_path);
         }
 
+        self.apply_overlay(written, deleted, &mut invalidated)?;
+        Ok(invalidated)
+    }
+
+    /// Applies candidate deletions and file writes directly onto `self.repo_dir`, breaking any
+    /// hardlinks before writing and tracking all touched paths for reset on the next run.
+    pub fn apply_overlay(
+        &mut self,
+        written: &[(PathBuf, String)],
+        deleted: &[PathBuf],
+        invalidated: &mut Vec<String>,
+    ) -> Result<(), String> {
+        fn push_inv(inv: &mut Vec<String>, p: &Path) {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if !inv.contains(&s) {
+                inv.push(s);
+            }
+        }
+
         for del in deleted {
             let dst = self.repo_dir.join(del);
             if dst.exists() || dst.is_symlink() {
@@ -427,7 +446,7 @@ impl SlotWorker {
             if !self.dirty_paths.contains(del) {
                 self.dirty_paths.push(del.clone());
             }
-            push_inv(&mut invalidated, del);
+            push_inv(invalidated, del);
         }
 
         for (rel, content) in written {
@@ -445,10 +464,10 @@ impl SlotWorker {
             if !self.dirty_paths.contains(rel) {
                 self.dirty_paths.push(rel.clone());
             }
-            push_inv(&mut invalidated, rel);
+            push_inv(invalidated, rel);
         }
 
-        Ok(invalidated)
+        Ok(())
     }
 
     pub fn track_generated_paths(&mut self, generated: &[PathBuf]) {

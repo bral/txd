@@ -4,7 +4,8 @@ use crate::db::{MetricsSummary, SpecAssertion, StateDb, SymbolLock, is_test_file
 use crate::git_tree::{
     DirtyWorktreePaths, GitPaths, checkout_index_paths_to_dir, commit_sandbox_to_branch,
     compute_lockfile_hash, compute_sandbox_tree_sha, head_commit_sha, list_worktree_dirty_paths,
-    read_staged_snapshot, validate_git_index_file,
+    read_blob_at_commit, read_staged_snapshot, resolve_branch_tip, sync_slot_to_commit,
+    validate_git_index_file,
 };
 use crate::invariants::{InvariantEngine, InvariantGuidance};
 use crate::spec_index::{
@@ -1365,10 +1366,34 @@ pub fn execute_prepare(state: &Arc<DaemonState>, paths: &[String]) -> Result<Pre
     })
 }
 
+#[cfg(test)]
 fn resolve_mutations(
     repo_root: &Path,
     edits: Vec<FileEdit>,
 ) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+    resolve_mutations_with_reader(edits, |rel| {
+        fs::read_to_string(repo_root.join(rel)).map_err(|e| e.to_string())
+    })
+}
+
+fn resolve_mutations_from_base(
+    git_paths: &GitPaths,
+    edits: Vec<FileEdit>,
+    base_commit: Option<&str>,
+) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+    resolve_mutations_with_reader(edits, |rel| match base_commit {
+        Some(oid) => read_blob_at_commit(git_paths, oid, rel),
+        None => fs::read_to_string(git_paths.worktree_root.join(rel)).map_err(|e| e.to_string()),
+    })
+}
+
+fn resolve_mutations_with_reader<F>(
+    edits: Vec<FileEdit>,
+    read_base: F,
+) -> Result<(Vec<(String, String)>, Vec<String>), String>
+where
+    F: Fn(&str) -> Result<String, String>,
+{
     let mut virtual_fs: BTreeMap<String, String> = BTreeMap::new();
     let mut deleted_set: BTreeSet<String> = BTreeSet::new();
 
@@ -1391,8 +1416,7 @@ fn resolve_mutations(
             let mut base_text = if let Some(mem) = virtual_fs.remove(&src) {
                 mem
             } else {
-                fs::read_to_string(repo_root.join(&src))
-                    .map_err(|e| format!("rename source '{src}' not found: {e}"))?
+                read_base(&src).map_err(|e| format!("rename source '{src}' not found: {e}"))?
             };
             deleted_set.insert(src);
             deleted_set.remove(&dst);
@@ -1422,8 +1446,7 @@ fn resolve_mutations(
             let mut buf = if let Some(mem) = virtual_fs.get(&target) {
                 mem.clone()
             } else {
-                fs::read_to_string(repo_root.join(&target))
-                    .map_err(|e| format!("cannot patch '{target}': {e}"))?
+                read_base(&target).map_err(|e| format!("cannot patch '{target}': {e}"))?
             };
             for (idx, patch) in edit.patches.iter().enumerate() {
                 buf = apply_single_hunk(&buf, patch, &target, idx)?;
@@ -1447,6 +1470,132 @@ fn resolve_mutations(
     let written: Vec<(String, String)> = virtual_fs.into_iter().collect();
     let deleted: Vec<String> = deleted_set.into_iter().collect();
     Ok((written, deleted))
+}
+
+struct WorktreeSnapshot {
+    head_sha: String,
+    dirty_hashes: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    target_hashes: BTreeMap<PathBuf, Option<[u8; 32]>>,
+}
+
+fn hash_live_path(path: &Path) -> Option<[u8; 32]> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(path).ok()?;
+        hasher.update(b"symlink\0");
+        hasher.update(target.to_string_lossy().as_bytes());
+        Some(*hasher.finalize().as_bytes())
+    } else if meta.is_file() {
+        let bytes = fs::read(path).ok()?;
+        hasher.update(b"file\0");
+        hasher.update(&bytes);
+        Some(*hasher.finalize().as_bytes())
+    } else {
+        None
+    }
+}
+
+fn capture_worktree_snapshot(
+    git_paths: &GitPaths,
+    dirty: &DirtyWorktreePaths,
+    target_written: &[PathBuf],
+    target_deleted: &[PathBuf],
+) -> WorktreeSnapshot {
+    let root = git_paths.worktree_root.as_path();
+    let mut dirty_hashes = BTreeMap::new();
+    for p in &dirty.present {
+        dirty_hashes.insert(p.clone(), hash_live_path(&root.join(p)));
+    }
+    for d in &dirty.deleted {
+        dirty_hashes.insert(d.clone(), None);
+    }
+    let mut target_hashes = BTreeMap::new();
+    for p in target_written.iter().chain(target_deleted.iter()) {
+        target_hashes.insert(p.clone(), hash_live_path(&root.join(p)));
+    }
+    WorktreeSnapshot {
+        head_sha: head_commit_sha(root),
+        dirty_hashes,
+        target_hashes,
+    }
+}
+
+fn verify_worktree_snapshot_unchanged(
+    git_paths: &GitPaths,
+    expected: &WorktreeSnapshot,
+    target_written: &[PathBuf],
+    target_deleted: &[PathBuf],
+) -> Result<(), String> {
+    let current_dirty = list_worktree_dirty_paths(git_paths)?;
+    let current = capture_worktree_snapshot(
+        git_paths,
+        &current_dirty,
+        target_written,
+        target_deleted,
+    );
+    if current.head_sha != expected.head_sha {
+        return Err(
+            "worktree conflict: HEAD moved during transaction verification; retry apply".to_string(),
+        );
+    }
+    if current.target_hashes != expected.target_hashes {
+        let changed = current
+            .target_hashes
+            .iter()
+            .find(|(k, v)| expected.target_hashes.get(*k) != Some(*v))
+            .map(|(k, _)| k.display().to_string())
+            .unwrap_or_else(|| "target file".to_string());
+        return Err(format!(
+            "worktree conflict: '{changed}' changed on disk during verification; retry apply"
+        ));
+    }
+    if current.dirty_hashes != expected.dirty_hashes {
+        let changed = current
+            .dirty_hashes
+            .iter()
+            .find(|(k, v)| expected.dirty_hashes.get(*k) != Some(*v))
+            .or_else(|| {
+                expected
+                    .dirty_hashes
+                    .iter()
+                    .find(|(k, v)| current.dirty_hashes.get(*k) != Some(*v))
+            })
+            .map(|(k, _)| k.display().to_string())
+            .unwrap_or_else(|| "worktree".to_string());
+        return Err(format!(
+            "worktree conflict: live worktree changed ('{changed}') during verification; retry apply"
+        ));
+    }
+    Ok(())
+}
+
+fn check_symbol_lock_conflicts(
+    state: &DaemonState,
+    paths: &[String],
+    agent_id: Option<&str>,
+) -> Result<(), Vec<String>> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let conflicts = state
+        .db
+        .lock()
+        .unwrap()
+        .conflicting_locks_for_paths(paths, agent_id)
+        .map_err(|e| vec![e])?;
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    Err(conflicts
+        .into_iter()
+        .map(|l| {
+            format!(
+                "symbol lock conflict: '{}::{}' is locked by agent '{}'",
+                l.target_path, l.symbol_name, l.agent_id
+            )
+        })
+        .collect())
 }
 
 fn execute_apply(
@@ -1476,11 +1625,52 @@ fn execute_apply_inner(
     let repo_root = state.git_paths.worktree_root.as_path();
     let lockfile_sha = state.lockfile_sha.lock().unwrap().clone();
 
-    // 1. Resolve patches, renames, deletions, and full writes (<0.5ms)
-    let (written_strings, deleted_strings) = match resolve_mutations(repo_root, edits) {
-        Ok(pair) => pair,
-        Err(e) => return fail_apply("patch", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+    // 0. In branch mode, resolve existing tip (or HEAD) up front so patches, slot base, and CAS share one commit.
+    let (branch_old_oid, branch_base_oid) = if let Some(br) = branch {
+        let old = match resolve_branch_tip(&state.git_paths, br) {
+            Ok(v) => v,
+            Err(e) => return fail_apply("git_branch", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+        };
+        let base = match &old {
+            Some(oid) => oid.clone(),
+            None => {
+                let h = head_commit_sha(repo_root);
+                if h.is_empty() {
+                    return fail_apply(
+                        "git_branch",
+                        vec!["cannot commit to branch: repository has no HEAD commit".to_string()],
+                        0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        total_t0,
+                    );
+                }
+                h
+            }
+        };
+        (old, Some(base))
+    } else {
+        (None, None)
     };
+
+    // 1. Resolve patches, renames, deletions, and full writes (<0.5ms)
+    let (written_strings, deleted_strings) =
+        match resolve_mutations_from_base(&state.git_paths, edits, branch_base_oid.as_deref()) {
+            Ok(pair) => pair,
+            Err(e) => return fail_apply("patch", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+        };
+
+    // 1.5. Enforce active SSI symbol locks before spending slot/verifier budget (re-checked under promote_lock).
+    let mut all_seed_paths: Vec<String> = written_strings.iter().map(|(p, _)| p.clone()).collect();
+    for d in &deleted_strings {
+        if !all_seed_paths.contains(d) {
+            all_seed_paths.push(d.clone());
+        }
+    }
+    if let Err(lock_errs) = check_symbol_lock_conflicts(state, &all_seed_paths, agent_id) {
+        return fail_apply("lock_conflict", lock_errs, 0, 0.0, 0.0, 0.0, total_t0);
+    }
 
     // 2. Synchronous `<1ms` `.claude/invariants.{yaml,json}` `pre_checks` + architectural guardrails
     let inv_errors = state.invariants.lock().unwrap().check_files(&written_strings);
@@ -1489,13 +1679,6 @@ fn execute_apply_inner(
     }
 
     // 3. Compute impact plan BEFORE mutating graph so deleted files still pull in all importers!
-    let mut all_seed_paths: Vec<String> = written_strings.iter().map(|(p, _)| p.clone()).collect();
-    for d in &deleted_strings {
-        if !all_seed_paths.contains(d) {
-            all_seed_paths.push(d.clone());
-        }
-    }
-
     let ws_meta = state.ws_meta.lock().unwrap().clone();
     let impact = match state
         .db
@@ -1509,41 +1692,107 @@ fn execute_apply_inner(
 
     let mut verified_stages: Vec<String> = Vec::new();
 
-    // 4. Acquire bounded CoW Slot and stage mutations (plus uncommitted `live_dirty` in worktree mode)
+    // 4. Snapshot dirty live worktree and acquire bounded CoW Slot.
+    // - Worktree mode: mirror live_dirty into the slot and capture base-state CAS hashes.
+    // - Branch mode: scrub dirty live files back to `branch_base_oid` in the slot (and tsserver) so
+    //   branch verification never passes against uncommitted worktree edits dropped by `read-tree`.
+    let current_live_dirty = match list_worktree_dirty_paths(&state.git_paths) {
+        Ok(d) => d,
+        Err(e) => return fail_apply("git_status", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
+    };
     let live_dirty: Option<DirtyWorktreePaths> = if branch.is_none() {
-        match list_worktree_dirty_paths(&state.git_paths) {
-            Ok(d) => Some(d),
-            Err(e) => return fail_apply("git_status", vec![e], 0, 0.0, 0.0, 0.0, total_t0),
-        }
+        Some(current_live_dirty.clone())
     } else {
         None
     };
+
+    let initial_written_paths: Vec<(PathBuf, String)> = written_strings
+        .iter()
+        .map(|(p, c)| (PathBuf::from(p), c.clone()))
+        .collect();
+    let written_pb_list: Vec<PathBuf> = initial_written_paths
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect();
+    let deleted_rel_paths: Vec<PathBuf> = deleted_strings.iter().map(PathBuf::from).collect();
+
+    let pre_apply_snapshot: Option<WorktreeSnapshot> = live_dirty.as_ref().map(|ld| {
+        capture_worktree_snapshot(&state.git_paths, ld, &written_pb_list, &deleted_rel_paths)
+    });
 
     let mut slot = state.slots.acquire();
     let slot_used = slot.slot_id;
 
     let mut pre_edit_disk_texts: BTreeMap<String, String> = BTreeMap::new();
     for (rel_str, _) in &written_strings {
-        if let Ok(orig) = fs::read_to_string(repo_root.join(rel_str)) {
+        let orig = match branch_base_oid.as_deref() {
+            Some(oid) => read_blob_at_commit(&state.git_paths, oid, rel_str).ok(),
+            None => fs::read_to_string(repo_root.join(rel_str)).ok(),
+        };
+        if let Some(orig) = orig {
             pre_edit_disk_texts.insert(rel_str.clone(), orig);
         }
     }
 
-    let initial_written_paths: Vec<(PathBuf, String)> = written_strings
-        .iter()
-        .map(|(p, c)| (PathBuf::from(p), c.clone()))
-        .collect();
-    let deleted_rel_paths: Vec<PathBuf> = deleted_strings.iter().map(PathBuf::from).collect();
+    let mut branch_ts_context_overrides: Vec<(PathBuf, String)> = Vec::new();
+    let mut branch_ts_deleted: Vec<PathBuf> = Vec::new();
 
-    let invalidated = match slot.stage_mutations(
-        repo_root,
-        live_dirty.as_ref(),
-        &initial_written_paths,
-        &deleted_rel_paths,
-    ) {
-        Ok(inv) => inv,
-        Err(e) => {
+    let invalidated = if let Some(base_oid) = branch_base_oid.as_deref() {
+        let mut inv = match slot.stage_mutations(repo_root, None, &[], &[]) {
+            Ok(inv) => inv,
+            Err(e) => return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0),
+        };
+        let ref_sync = match sync_slot_to_commit(
+            &state.git_paths,
+            base_oid,
+            &current_live_dirty,
+            &slot.repo_dir,
+            &slot.slot_dir,
+        ) {
+            Ok(plan) => plan,
+            Err(e) => return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0),
+        };
+        slot.track_generated_paths(&ref_sync.checkout_paths);
+        slot.track_generated_paths(&ref_sync.remove_paths);
+
+        let written_set: BTreeSet<&Path> = written_pb_list.iter().map(PathBuf::as_path).collect();
+        let deleted_set: BTreeSet<&Path> = deleted_rel_paths.iter().map(PathBuf::as_path).collect();
+        for p in &ref_sync.checkout_paths {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if !inv.contains(&s) {
+                inv.push(s);
+            }
+            if !written_set.contains(p.as_path()) && !deleted_set.contains(p.as_path()) {
+                if let Ok(text) = fs::read_to_string(slot.repo_dir.join(p)) {
+                    branch_ts_context_overrides.push((p.clone(), text));
+                }
+            }
+        }
+        for p in &ref_sync.remove_paths {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if !inv.contains(&s) {
+                inv.push(s);
+            }
+            if !written_set.contains(p.as_path()) && !deleted_set.contains(p.as_path()) {
+                branch_ts_deleted.push(p.clone());
+            }
+        }
+
+        if let Err(e) = slot.apply_overlay(&initial_written_paths, &deleted_rel_paths, &mut inv) {
             return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0);
+        }
+        inv
+    } else {
+        match slot.stage_mutations(
+            repo_root,
+            live_dirty.as_ref(),
+            &initial_written_paths,
+            &deleted_rel_paths,
+        ) {
+            Ok(inv) => inv,
+            Err(e) => {
+                return fail_apply("slot_stage", vec![e], slot_used, 0.0, 0.0, 0.0, total_t0);
+            }
         }
     };
 
@@ -1655,6 +1904,9 @@ fn execute_apply_inner(
         // output before and after, downstream importers cannot change diagnostics—check edited files only.
         let can_skip_caller_cone = deleted_rel_paths.is_empty()
             && generated_overrides.is_empty()
+            && branch_ts_context_overrides.is_empty()
+            && branch_ts_deleted.is_empty()
+            && branch_old_oid.is_none()
             && ts_overrides.iter().any(|(p, _)| is_ts_source_path(p))
             && {
                 let mut pairs: Vec<(String, &str, &str)> = Vec::with_capacity(ts_overrides.len());
@@ -1710,6 +1962,11 @@ fn execute_apply_inner(
             .filter(|_| other_dirty_exists)
             .map(|ld| (ld.present.as_slice(), ld.deleted.as_slice()));
 
+        let mut ts_context_all = generated_overrides;
+        ts_context_all.extend(branch_ts_context_overrides);
+        let mut ts_deleted_all = deleted_rel_paths.clone();
+        ts_deleted_all.extend(branch_ts_deleted);
+
         let (elapsed, verified_tc) = match run_typecheck_stage(
             state,
             slot_used,
@@ -1717,8 +1974,8 @@ fn execute_apply_inner(
             total_t0,
             ts_t0,
             &ts_overrides,
-            &generated_overrides,
-            &deleted_rel_paths,
+            &ts_context_all,
+            &ts_deleted_all,
             check_cone,
             disk_sync,
         ) {
@@ -1801,6 +2058,19 @@ fn execute_apply_inner(
 
     let (tree_sha, commit_sha) = {
         let _guard = state.promote_lock.lock().unwrap();
+        // Re-check active symbol locks under promote_lock so a lock acquired while this slot ran
+        // cannot be bypassed at promote/commit time.
+        if let Err(lock_errs) = check_symbol_lock_conflicts(state, &all_seed_paths, agent_id) {
+            return fail_apply(
+                "lock_conflict",
+                lock_errs,
+                slot_used,
+                lint_ms,
+                typecheck_ms,
+                specs_ms,
+                total_t0,
+            );
+        }
         if let Some(br) = branch {
             let msg = message.unwrap_or("feat: verified agent transaction");
             match commit_sandbox_to_branch(
@@ -1811,6 +2081,7 @@ fn execute_apply_inner(
                 &deleted_rel_paths,
                 br,
                 msg,
+                branch_old_oid.as_deref(),
             ) {
                 Ok((t_sha, c_sha)) => (t_sha, Some(c_sha)),
                 Err(e) => {
@@ -1826,6 +2097,26 @@ fn execute_apply_inner(
                 }
             }
         } else {
+            // Verify live worktree base state did not drift during verification (blocks lost updates
+            // and cross-file write skew before promoting a single byte or minting receipts).
+            if let Some(ref expected_snap) = pre_apply_snapshot {
+                if let Err(e) = verify_worktree_snapshot_unchanged(
+                    &state.git_paths,
+                    expected_snap,
+                    &written_only_pb,
+                    &deleted_rel_paths,
+                ) {
+                    return fail_apply(
+                        "conflict",
+                        vec![e],
+                        slot_used,
+                        lint_ms,
+                        typecheck_ms,
+                        specs_ms,
+                        total_t0,
+                    );
+                }
+            }
             // If `live_repo` already had other uncommitted edits before this transaction:
             // - Chained `tx_apply` edits (`pre_tx_tree_sha` already has stage receipts) keep matching stages!
             // - Unverified direct disk edits (`pre_tx_tree_sha` has no receipts) fail closed (empty receipt stages)!
@@ -3630,5 +3921,350 @@ mod tests {
 
         srv_handle.join().unwrap();
         let _ = fs::remove_file(&sock);
+    }
+
+    fn make_test_daemon(
+        tag: &str,
+        files: &[(&str, &str)],
+        runner_cmd: Option<&str>,
+    ) -> (PathBuf, Arc<DaemonState>) {
+        let base = std::env::temp_dir().join(format!(
+            "txd_daemon_{}_{}_{}",
+            tag,
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let slots_root = base.join("slots");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&slots_root).unwrap();
+
+        let git = |args: &[&str]| {
+            let s = Command::new("/usr/bin/git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(s.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        for (rel, content) in files {
+            let full = repo.join(rel);
+            if let Some(p) = full.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(&full, content).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "--no-verify", "-m", "init"]);
+
+        let gp = GitPaths::resolve(&repo).unwrap();
+        let db = StateDb::open(&gp).unwrap();
+        index_repository(&gp.worktree_root, &db).unwrap();
+        let ws_meta = discover_workspace_meta(&gp.worktree_root);
+        let repo_cfg = RepoConfig::default();
+        let runner_kind = match runner_cmd {
+            Some(cmd) => RunnerKind::Custom(cmd.to_string()),
+            None => RunnerKind::Custom("true".to_string()),
+        };
+        let runner_options = RunnerOptions {
+            runner: runner_kind.clone(),
+            timeout: Duration::from_secs(15),
+        };
+        let slots = SlotPool::new_with_options(
+            &gp.worktree_root,
+            &slots_root,
+            2,
+            &ws_meta,
+            &runner_options,
+        )
+        .unwrap();
+        let lockfile_sha = compute_lockfile_hash(&gp.worktree_root);
+        let fingerprint = capture_repo_fingerprint(&gp);
+        let state = Arc::new(DaemonState {
+            git_paths: gp,
+            repo_cfg,
+            runner_kind,
+            db: Mutex::new(db),
+            invariants: Mutex::new(InvariantEngine::load(&repo)),
+            ws_meta: Mutex::new(ws_meta),
+            eslint_matcher: Mutex::new(None),
+            lockfile_sha: Mutex::new(lockfile_sha),
+            fingerprint: Mutex::new(fingerprint),
+            ts: Mutex::new(None),
+            warm_lint: Mutex::new(None),
+            slots,
+            slot_count: 2,
+            fmt_sem: CountingSemaphore::new(4),
+            promote_lock: Mutex::new(()),
+            verify_staged_lock: Mutex::new(()),
+            shutdown: AtomicBool::new(false),
+            started_at: Instant::now(),
+            last_activity_ms: AtomicU64::new(now_epoch_ms()),
+            in_flight: AtomicUsize::new(0),
+        });
+        (base, state)
+    }
+
+    #[test]
+    fn test_apply_rejects_path_locked_by_another_agent() {
+        let (base, state) = make_test_daemon(
+            "lock_enforce",
+            &[("src/a.js", "export const a = 1;\n")],
+            None,
+        );
+        // Agent A acquires lock on src/a.js::a.
+        assert!(
+            state
+                .db
+                .lock()
+                .unwrap()
+                .acquire_symbol_lock("src/a.js", "a", "agent-a")
+                .unwrap()
+                .is_none()
+        );
+
+        let edit_a = || {
+            vec![FileEdit {
+                path: "src/a.js".to_string(),
+                content: Some("export const a = 2;\n".to_string()),
+                ..Default::default()
+            }]
+        };
+
+        // Agent B must be rejected with lock_conflict.
+        let resp_b = execute_apply(&state, edit_a(), None, None, Some("agent-b"), false);
+        assert!(!resp_b.ok, "expected agent-b to be blocked by agent-a lock");
+        assert_eq!(resp_b.stage_failed.as_deref(), Some("lock_conflict"));
+
+        // Anonymous apply (agent_id: None) must ALSO be rejected.
+        let resp_anon = execute_apply(&state, edit_a(), None, None, None, false);
+        assert!(!resp_anon.ok, "expected anonymous apply to be blocked by agent-a lock");
+        assert_eq!(resp_anon.stage_failed.as_deref(), Some("lock_conflict"));
+
+        // Live file untouched so far.
+        assert_eq!(
+            fs::read_to_string(state.git_paths.worktree_root.join("src/a.js")).unwrap(),
+            "export const a = 1;\n"
+        );
+
+        // Lock holder (agent-a) succeeds and releases its lock.
+        let resp_a = execute_apply(&state, edit_a(), None, None, Some("agent-a"), false);
+        assert!(resp_a.ok, "expected lock owner agent-a to succeed: {:?}", resp_a.errors);
+        assert!(
+            state
+                .db
+                .lock()
+                .unwrap()
+                .locks_for_paths(&["src/a.js".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+
+        state.slots.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_apply_rejects_concurrent_lost_update_and_write_skew() {
+        // Custom runner deterministically mutates live_repo WHILE slot is verifying,
+        // exercising both same-file lost update and cross-file write skew.
+        let base_a = std::env::temp_dir().join(format!(
+            "txd_cas_marker_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&base_a);
+        fs::create_dir_all(&base_a).unwrap();
+        let trigger_file = base_a.join("live_target.txt");
+        let runner_script = format!(
+            "sh -c 'tgt=$(cat \"{}\" 2>/dev/null || true); if [ -n \"$tgt\" ]; then printf \"// concurrent live edit\\n\" >> \"$tgt\"; fi'",
+            trigger_file.display()
+        );
+
+        let (base, state) = make_test_daemon(
+            "promote_cas",
+            &[
+                ("src/a.js", "export const a = 1;\n"),
+                ("src/b.js", "export const b = 1;\n"),
+                ("src/a.test.js", "import './a.js';\nimport './b.js';\n"),
+            ],
+            Some(&runner_script),
+        );
+        let live_a = state.git_paths.worktree_root.join("src/a.js");
+        let live_b = state.git_paths.worktree_root.join("src/b.js");
+
+        // 1. Same-file lost update: live_a changes mid-verification -> promote must reject!
+        fs::write(&trigger_file, live_a.to_string_lossy().as_bytes()).unwrap();
+        let resp_lu = execute_apply(
+            &state,
+            vec![FileEdit {
+                path: "src/a.js".to_string(),
+                content: Some("export const a = 2;\n".to_string()),
+                ..Default::default()
+            }],
+            None,
+            None,
+            Some("agent-a"),
+            false,
+        );
+        assert!(
+            !resp_lu.ok,
+            "expected promote CAS to reject same-file lost update"
+        );
+        assert_eq!(resp_lu.stage_failed.as_deref(), Some("conflict"));
+        assert!(
+            fs::read_to_string(&live_a)
+                .unwrap()
+                .contains("concurrent live edit"),
+            "concurrent live edit on a.js must not be silently overwritten"
+        );
+
+        // Reset live_a cleanly to HEAD for write-skew test.
+        fs::write(&live_a, "export const a = 1;\n").unwrap();
+
+        // 2. Cross-file write skew: tx edits a.js, while live_b changes mid-verification -> reject!
+        fs::write(&trigger_file, live_b.to_string_lossy().as_bytes()).unwrap();
+        let resp_ws = execute_apply(
+            &state,
+            vec![FileEdit {
+                path: "src/a.js".to_string(),
+                content: Some("export const a = 3;\n".to_string()),
+                ..Default::default()
+            }],
+            None,
+            None,
+            Some("agent-a"),
+            false,
+        );
+        assert!(
+            !resp_ws.ok,
+            "expected promote CAS to reject cross-file write skew"
+        );
+        assert_eq!(resp_ws.stage_failed.as_deref(), Some("conflict"));
+        assert_eq!(
+            fs::read_to_string(&live_a).unwrap(),
+            "export const a = 1;\n",
+            "a.js must not promote into an untested (a=3, b=modified) live combination"
+        );
+
+        // 3. Sequential (non-conflicting) chained applies still succeed cleanly.
+        fs::write(&live_a, "export const a = 1;\n").unwrap();
+        fs::write(&live_b, "export const b = 1;\n").unwrap();
+        let _ = fs::remove_file(&trigger_file);
+        let r_seq1 = execute_apply(
+            &state,
+            vec![FileEdit {
+                path: "src/a.js".to_string(),
+                content: Some("export const a = 10;\n".to_string()),
+                ..Default::default()
+            }],
+            None,
+            None,
+            Some("agent-a"),
+            false,
+        );
+        assert!(r_seq1.ok, "sequential apply 1 should succeed: {:?}", r_seq1.errors);
+        let r_seq2 = execute_apply(
+            &state,
+            vec![FileEdit {
+                path: "src/b.js".to_string(),
+                content: Some("export const b = 20;\n".to_string()),
+                ..Default::default()
+            }],
+            None,
+            None,
+            Some("agent-a"),
+            false,
+        );
+        assert!(r_seq2.ok, "sequential chained apply 2 should succeed: {:?}", r_seq2.errors);
+        assert_eq!(fs::read_to_string(&live_a).unwrap(), "export const a = 10;\n");
+        assert_eq!(fs::read_to_string(&live_b).unwrap(), "export const b = 20;\n");
+
+        state.slots.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&base_a);
+    }
+
+    #[test]
+    fn test_apply_branch_isolates_dirty_worktree_and_advances_tip() {
+        // Runner fails if the CoW slot sees dirty live_repo a.js or untracked junk.js!
+        let runner_cmd = "sh -c 'grep -q \"export const a = 1;\" src/a.js && test ! -e src/junk.js'";
+        let (base, state) = make_test_daemon(
+            "branch_clean",
+            &[
+                ("src/a.js", "export const a = 1;\n"),
+                ("src/b.js", "export const b = 1;\n"),
+                ("src/b.test.js", "import './b.js';\nimport './a.js';\n"),
+            ],
+            Some(runner_cmd),
+        );
+
+        // Dirty live worktree AND poison warm slots via verify_worktree so slot.repo_dir actually
+        // holds dirty a.js and untracked junk.js before branch-mode runs.
+        let live_a = state.git_paths.worktree_root.join("src/a.js");
+        let live_junk = state.git_paths.worktree_root.join("src/junk.js");
+        fs::write(&live_a, "export const a = 'DIRTY_UNCOMMITTED';\n").unwrap();
+        fs::write(&live_junk, "export const junk = true;\n").unwrap();
+        let dirty_check = execute_verify_worktree(&state);
+        assert!(
+            !dirty_check.ok,
+            "worktree verify should see dirty a.js and fail runner"
+        );
+
+        // 1. First branch commit on feat/clean must verify against clean HEAD (a=1, no junk.js).
+        let r1 = execute_apply(
+            &state,
+            vec![FileEdit {
+                path: "src/b.js".to_string(),
+                content: Some("export const b = 2;\n".to_string()),
+                ..Default::default()
+            }],
+            Some("feat/clean"),
+            Some("commit 1"),
+            Some("agent-a"),
+            false,
+        );
+        assert!(r1.ok, "branch commit 1 should verify cleanly against HEAD: {:?}", r1.errors);
+        let c1 = r1.commit_sha.expect("commit 1 sha");
+
+        // Live dirty worktree must remain untouched.
+        assert_eq!(
+            fs::read_to_string(&live_a).unwrap(),
+            "export const a = 'DIRTY_UNCOMMITTED';\n"
+        );
+        assert!(live_junk.exists());
+
+        // 2. Second branch commit patches b.js from 2 -> 3 (must read b=2 from branch tip c1, not HEAD b=1!).
+        let r2 = execute_apply(
+            &state,
+            vec![FileEdit {
+                path: "src/b.js".to_string(),
+                patches: vec![HunkPatch {
+                    old: "export const b = 2;".to_string(),
+                    new: "export const b = 3;".to_string(),
+                }],
+                ..Default::default()
+            }],
+            Some("feat/clean"),
+            Some("commit 2"),
+            Some("agent-a"),
+            false,
+        );
+        assert!(r2.ok, "branch commit 2 should chain onto c1: {:?}", r2.errors);
+        let c2 = r2.commit_sha.expect("commit 2 sha");
+        assert_ne!(c1, c2);
+        let parent_out = Command::new("/usr/bin/git")
+            .current_dir(&state.git_paths.worktree_root)
+            .args(["rev-parse", &format!("{c2}^1")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&parent_out.stdout).trim(), c1);
+
+        state.slots.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -11,6 +11,41 @@ pub struct SpecAssertion {
     pub assertions: Vec<String>,
 }
 
+/// Default TTL after which an un-released symbol lock from a crashed/abandoned agent expires.
+pub const SYMBOL_LOCK_TTL_MS: u64 = 30 * 60 * 1000;
+
+struct TxRollbackGuard<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> TxRollbackGuard<'a> {
+    fn begin_immediate(conn: &'a Connection) -> Result<Self, String> {
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        self.conn
+            .execute_batch("COMMIT")
+            .map_err(|e| e.to_string())?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TxRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolLock {
     pub target_path: String,
@@ -372,47 +407,85 @@ impl StateDb {
         symbol_name: &str,
         agent_id: &str,
     ) -> Result<Option<SymbolLock>, String> {
-        let mut stmt = self
+        self.acquire_symbol_lock_at(
+            target_path,
+            symbol_name,
+            agent_id,
+            now_ms(),
+            SYMBOL_LOCK_TTL_MS,
+        )
+    }
+
+    pub fn acquire_symbol_lock_at(
+        &self,
+        target_path: &str,
+        symbol_name: &str,
+        agent_id: &str,
+        now: u64,
+        ttl_ms: u64,
+    ) -> Result<Option<SymbolLock>, String> {
+        let cutoff = now.saturating_sub(ttl_ms);
+        let tx = TxRollbackGuard::begin_immediate(&self.shared)?;
+        let changed = self
             .shared
-            .prepare(
-                "SELECT agent_id, locked_at_ms FROM symbol_locks WHERE target_path = ?1 AND symbol_name = ?2",
+            .execute(
+                "INSERT INTO symbol_locks (target_path, symbol_name, agent_id, locked_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(target_path, symbol_name) DO UPDATE SET
+                     agent_id = excluded.agent_id,
+                     locked_at_ms = excluded.locked_at_ms
+                 WHERE symbol_locks.agent_id = excluded.agent_id
+                    OR symbol_locks.locked_at_ms <= ?5",
+                params![target_path, symbol_name, agent_id, now as i64, cutoff as i64],
             )
             .map_err(|e| e.to_string())?;
-        if let Ok((holder, ts)) = stmt.query_row(params![target_path, symbol_name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
-        }) {
-            if holder != agent_id {
-                return Ok(Some(SymbolLock {
-                    target_path: target_path.to_string(),
-                    symbol_name: symbol_name.to_string(),
-                    agent_id: holder,
-                    locked_at_ms: ts,
-                }));
-            }
+
+        if changed > 0 {
+            tx.commit()?;
+            return Ok(None);
         }
 
-        let now = now_ms();
-        self.shared
-            .execute(
-                "INSERT OR REPLACE INTO symbol_locks (target_path, symbol_name, agent_id, locked_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![target_path, symbol_name, agent_id, now as i64],
+        let (holder, ts) = self
+            .shared
+            .query_row(
+                "SELECT agent_id, locked_at_ms FROM symbol_locks WHERE target_path = ?1 AND symbol_name = ?2",
+                params![target_path, symbol_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
             )
             .map_err(|e| e.to_string())?;
-        Ok(None)
+        tx.commit()?;
+        Ok(Some(SymbolLock {
+            target_path: target_path.to_string(),
+            symbol_name: symbol_name.to_string(),
+            agent_id: holder,
+            locked_at_ms: ts,
+        }))
     }
 
     pub fn locks_for_paths(&self, paths: &[String]) -> Result<Vec<SymbolLock>, String> {
+        self.locks_for_paths_at(paths, now_ms(), SYMBOL_LOCK_TTL_MS)
+    }
+
+    pub fn locks_for_paths_at(
+        &self,
+        paths: &[String],
+        now: u64,
+        ttl_ms: u64,
+    ) -> Result<Vec<SymbolLock>, String> {
+        let cutoff = now.saturating_sub(ttl_ms);
         let mut out = Vec::new();
         let mut stmt = self
             .shared
             .prepare(
-                "SELECT target_path, symbol_name, agent_id, locked_at_ms FROM symbol_locks WHERE target_path = ?1",
+                "SELECT target_path, symbol_name, agent_id, locked_at_ms
+                 FROM symbol_locks
+                 WHERE target_path = ?1 AND locked_at_ms > ?2
+                 ORDER BY symbol_name",
             )
             .map_err(|e| e.to_string())?;
         for p in paths {
             let rows = stmt
-                .query_map(params![p], |r| {
+                .query_map(params![p, cutoff as i64], |r| {
                     Ok(SymbolLock {
                         target_path: r.get(0)?,
                         symbol_name: r.get(1)?,
@@ -426,6 +499,20 @@ impl StateDb {
             }
         }
         Ok(out)
+    }
+
+    /// Returns all active (non-expired) symbol locks on `paths` held by an agent other than `agent_id`.
+    /// When `agent_id` is `None` (anonymous apply), every active lock on `paths` conflicts.
+    pub fn conflicting_locks_for_paths(
+        &self,
+        paths: &[String],
+        agent_id: Option<&str>,
+    ) -> Result<Vec<SymbolLock>, String> {
+        let locks = self.locks_for_paths(paths)?;
+        Ok(locks
+            .into_iter()
+            .filter(|l| agent_id.is_none_or(|aid| l.agent_id != aid))
+            .collect())
     }
 
     pub fn release_agent_locks(&self, agent_id: &str) -> Result<(), String> {
@@ -784,5 +871,116 @@ mod tests {
             .transitive_dependents(&["packages/core/types.ts".to_string()])
             .unwrap();
         assert!(type_srcs.contains(&"apps/web/card.tsx".to_string()));
+    }
+
+    #[test]
+    fn test_acquire_symbol_lock_atomic_across_concurrent_connections() {
+        let dir = std::env::temp_dir().join(format!(
+            "txd_db_lock_race_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shared.sqlite");
+        // Initialize schema once so concurrent connections start cleanly on WAL.
+        let _init = StateDb::open_shared_only(&db_path).unwrap();
+        drop(_init);
+
+        for round in 0..10 {
+            let symbol = format!("sym_{round}");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let mut handles = Vec::new();
+            for i in 0..8 {
+                let p = db_path.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                let sym = symbol.clone();
+                handles.push(std::thread::spawn(move || {
+                    let db = StateDb::open_shared_only(&p).unwrap();
+                    let agent = format!("agent-{i}");
+                    b.wait();
+                    let res = db.acquire_symbol_lock("src/a.ts", &sym, &agent).unwrap();
+                    (agent, res)
+                }));
+            }
+            let mut winners = Vec::new();
+            for h in handles {
+                let (agent, res) = h.join().unwrap();
+                if res.is_none() {
+                    winners.push(agent);
+                }
+            }
+            assert_eq!(
+                winners.len(),
+                1,
+                "round {round}: expected exactly 1 lock winner across 8 concurrent connections, got {winners:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_symbol_lock_ttl_expiry_and_conflict_filtering() {
+        let db = open_in_memory_db();
+        let t0: u64 = 10_000_000;
+        let ttl = SYMBOL_LOCK_TTL_MS;
+
+        // Agent A acquires at t0; re-entrant acquire refreshes timestamp.
+        assert!(
+            db.acquire_symbol_lock_at("src/a.ts", "foo", "agent-a", t0, ttl)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.acquire_symbol_lock_at("src/a.ts", "foo", "agent-a", t0 + 1000, ttl)
+                .unwrap()
+                .is_none()
+        );
+
+        // Agent B is blocked right before TTL expires.
+        let conflict = db
+            .acquire_symbol_lock_at("src/a.ts", "foo", "agent-b", t0 + 1000 + ttl - 1, ttl)
+            .unwrap()
+            .expect("expected active lock conflict before TTL");
+        assert_eq!(conflict.agent_id, "agent-a");
+        assert_eq!(conflict.locked_at_ms, t0 + 1000);
+
+        // Once TTL elapses, locks_for_paths_at hides the stale lock and Agent B atomically takes over.
+        assert!(
+            db.locks_for_paths_at(&["src/a.ts".to_string()], t0 + 1000 + ttl, ttl)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.acquire_symbol_lock_at("src/a.ts", "foo", "agent-b", t0 + 1000 + ttl, ttl)
+                .unwrap()
+                .is_none()
+        );
+
+        // Live lock conflict filtering: owner allowed, other agent and anonymous (None) blocked.
+        let now = now_ms();
+        assert!(
+            db.acquire_symbol_lock_at("src/b.ts", "bar", "owner-1", now, ttl)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.conflicting_locks_for_paths(&["src/b.ts".to_string()], Some("owner-1"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.conflicting_locks_for_paths(&["src/b.ts".to_string()], Some("other-2"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.conflicting_locks_for_paths(&["src/b.ts".to_string()], None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

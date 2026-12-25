@@ -1,7 +1,19 @@
 use std::fs;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+struct TempIndexGuard(PathBuf);
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 /// Worktree-safe Git directory paths resolved via `git rev-parse`.
 /// Inside `git worktree` checkouts (such as T3 Code worktrees), `<worktree>/.git` is a plain file
@@ -148,8 +160,9 @@ fn resolve_maybe_rel(base: &Path, raw: &str) -> Result<PathBuf, String> {
         .map_err(|e: std::io::Error| e.to_string())
 }
 
-/// Computes exact Git tree SHA for `sandbox_repo` using an isolated temporary index file stored
-/// in `scratch_dir` (never inside `sandbox_repo/.git`, which is a plain file in `git worktree`s!).
+/// Computes exact Git tree SHA for `sandbox_repo` using a hermetic temporary index seeded from
+/// `HEAD` (never copying live `.git/index`), so concurrent `git add` changes cannot sneak unverified
+/// blobs into a `stage_receipt`.
 pub fn compute_sandbox_tree_sha(
     git_paths: &GitPaths,
     sandbox_repo: &Path,
@@ -157,14 +170,33 @@ pub fn compute_sandbox_tree_sha(
     written_rel_paths: &[PathBuf],
     deleted_rel_paths: &[PathBuf],
 ) -> Result<String, String> {
-    let tx_index = scratch_dir.join(format!(
+    let tx_index = TempIndexGuard(scratch_dir.join(format!(
         "txd_idx_{}_{}",
         std::process::id(),
         now_nanos()
-    ));
-    let base_index = git_paths.git_dir.join("index");
-    if base_index.exists() {
-        fs::copy(&base_index, &tx_index).map_err(|e| e.to_string())?;
+    )));
+
+    let has_head = Command::new("/usr/bin/git")
+        .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .args(["rev-parse", "--verify", "-q", "HEAD"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if has_head {
+        let read_out = Command::new("/usr/bin/git")
+            .current_dir(&git_paths.worktree_root)
+            .env("GIT_DIR", &git_paths.git_dir)
+            .env("GIT_INDEX_FILE", &tx_index.0)
+            .args(["read-tree", "HEAD"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !read_out.status.success() {
+            return Err(String::from_utf8_lossy(&read_out.stderr).into_owned());
+        }
     }
 
     if !deleted_rel_paths.is_empty() {
@@ -172,13 +204,12 @@ pub fn compute_sandbox_tree_sha(
             .current_dir(sandbox_repo)
             .env("GIT_DIR", &git_paths.git_dir)
             .env("GIT_WORK_TREE", sandbox_repo)
-            .env("GIT_INDEX_FILE", &tx_index)
+            .env("GIT_INDEX_FILE", &tx_index.0)
             .args(["update-index", "--force-remove", "--"])
             .args(deleted_rel_paths)
             .output()
             .map_err(|e| e.to_string())?;
         if !rm_out.status.success() {
-            let _ = fs::remove_file(&tx_index);
             return Err(String::from_utf8_lossy(&rm_out.stderr).into_owned());
         }
     }
@@ -188,13 +219,12 @@ pub fn compute_sandbox_tree_sha(
             .current_dir(sandbox_repo)
             .env("GIT_DIR", &git_paths.git_dir)
             .env("GIT_WORK_TREE", sandbox_repo)
-            .env("GIT_INDEX_FILE", &tx_index)
+            .env("GIT_INDEX_FILE", &tx_index.0)
             .args(["add", "--"])
             .args(written_rel_paths)
             .output()
             .map_err(|e| e.to_string())?;
         if !add_out.status.success() {
-            let _ = fs::remove_file(&tx_index);
             return Err(String::from_utf8_lossy(&add_out.stderr).into_owned());
         }
     }
@@ -203,20 +233,186 @@ pub fn compute_sandbox_tree_sha(
         .current_dir(sandbox_repo)
         .env("GIT_DIR", &git_paths.git_dir)
         .env("GIT_WORK_TREE", sandbox_repo)
-        .env("GIT_INDEX_FILE", &tx_index)
+        .env("GIT_INDEX_FILE", &tx_index.0)
         .arg("write-tree")
         .output()
         .map_err(|e| e.to_string())?;
 
-    let _ = fs::remove_file(&tx_index);
     if !wt_out.status.success() {
         return Err(String::from_utf8_lossy(&wt_out.stderr).into_owned());
     }
     Ok(String::from_utf8_lossy(&wt_out.stdout).trim().to_string())
 }
 
+/// Validates `branch_name` and resolves `refs/heads/<branch_name>` to its current commit OID,
+/// or `None` when the branch does not yet exist.
+pub fn resolve_branch_tip(git_paths: &GitPaths, branch_name: &str) -> Result<Option<String>, String> {
+    let ref_name = format!("refs/heads/{branch_name}");
+    let chk = Command::new("/usr/bin/git")
+        .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .args(["check-ref-format", &ref_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("git check-ref-format: {e}"))?;
+    if !chk.success() {
+        return Err(format!("invalid branch name: '{branch_name}'"));
+    }
+
+    let out = Command::new("/usr/bin/git")
+        .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .args(["rev-parse", "--verify", "-q", &ref_name])
+        .output()
+        .map_err(|e| format!("git rev-parse {ref_name}: {e}"))?;
+    if out.status.success() {
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !oid.is_empty() {
+            return Ok(Some(oid));
+        }
+    }
+    Ok(None)
+}
+
+/// Reads UTF-8 file content of `rel_path` at `commit_oid` without touching the working tree.
+pub fn read_blob_at_commit(
+    git_paths: &GitPaths,
+    commit_oid: &str,
+    rel_path: &str,
+) -> Result<String, String> {
+    let spec = format!("{commit_oid}:{rel_path}");
+    let out = Command::new("/usr/bin/git")
+        .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .args(["show", &spec])
+        .output()
+        .map_err(|e| format!("git show {spec}: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("non-UTF-8 blob at {spec}: {e}"))
+}
+
+pub struct RefSyncPlan {
+    pub checkout_paths: Vec<PathBuf>,
+    pub remove_paths: Vec<PathBuf>,
+}
+
+/// Brings `slot_repo` (which starts from `live_repo` = `HEAD + live_dirty`) into exact parity
+/// with `commit_oid` by restoring/removing all paths in `live_dirty` and any paths differing
+/// between `HEAD` and `commit_oid`.
+pub fn sync_slot_to_commit(
+    git_paths: &GitPaths,
+    commit_oid: &str,
+    live_dirty: &DirtyWorktreePaths,
+    slot_repo: &Path,
+    scratch_dir: &Path,
+) -> Result<RefSyncPlan, String> {
+    let mut candidates: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for p in &live_dirty.present {
+        candidates.insert(p.clone());
+    }
+    for d in &live_dirty.deleted {
+        candidates.insert(d.clone());
+    }
+
+    let head = head_commit_sha(&git_paths.worktree_root);
+    if !head.is_empty() && head != commit_oid {
+        let diff_out = Command::new("/usr/bin/git")
+            .current_dir(&git_paths.worktree_root)
+            .env("GIT_DIR", &git_paths.git_dir)
+            .args([
+                "diff-tree",
+                "-r",
+                "--no-commit-id",
+                "-z",
+                "--name-only",
+                &head,
+                commit_oid,
+            ])
+            .output()
+            .map_err(|e| format!("git diff-tree: {e}"))?;
+        if !diff_out.status.success() {
+            return Err(String::from_utf8_lossy(&diff_out.stderr).trim().to_string());
+        }
+        for tok in diff_out.stdout.split(|&b| b == 0).filter(|t| !t.is_empty()) {
+            candidates.insert(PathBuf::from(String::from_utf8_lossy(tok).into_owned()));
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(RefSyncPlan {
+            checkout_paths: Vec::new(),
+            remove_paths: Vec::new(),
+        });
+    }
+
+    let tx_index = TempIndexGuard(scratch_dir.join(format!(
+        "txd_ref_sync_{}_{}",
+        std::process::id(),
+        now_nanos()
+    )));
+    let read_out = Command::new("/usr/bin/git")
+        .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .env("GIT_INDEX_FILE", &tx_index.0)
+        .args(["read-tree", commit_oid])
+        .output()
+        .map_err(|e| format!("git read-tree {commit_oid}: {e}"))?;
+    if !read_out.status.success() {
+        return Err(String::from_utf8_lossy(&read_out.stderr).trim().to_string());
+    }
+
+    let candidate_vec: Vec<PathBuf> = candidates.iter().cloned().collect();
+    let mut present_in_ref: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for chunk in candidate_vec.chunks(256) {
+        let ls_out = Command::new("/usr/bin/git")
+            .current_dir(&git_paths.worktree_root)
+            .env("GIT_DIR", &git_paths.git_dir)
+            .env("GIT_INDEX_FILE", &tx_index.0)
+            .args(["ls-files", "-z", "--"])
+            .args(chunk)
+            .output()
+            .map_err(|e| format!("git ls-files: {e}"))?;
+        if !ls_out.status.success() {
+            return Err(String::from_utf8_lossy(&ls_out.stderr).trim().to_string());
+        }
+        for tok in ls_out.stdout.split(|&b| b == 0).filter(|t| !t.is_empty()) {
+            present_in_ref.insert(PathBuf::from(String::from_utf8_lossy(tok).into_owned()));
+        }
+    }
+
+    let mut checkout_paths = Vec::new();
+    let mut remove_paths = Vec::new();
+    for p in candidates {
+        if present_in_ref.contains(&p) {
+            checkout_paths.push(p);
+        } else {
+            let _ = fs::remove_file(slot_repo.join(&p));
+            remove_paths.push(p);
+        }
+    }
+
+    if !checkout_paths.is_empty() {
+        checkout_index_paths_to_dir(git_paths, Some(&tx_index.0), slot_repo, &checkout_paths)?;
+    }
+
+    Ok(RefSyncPlan {
+        checkout_paths,
+        remove_paths,
+    })
+}
+
 /// Commits verified writes, renames, and deletions from `sandbox_repo` directly onto
 /// `refs/heads/<branch_name>` without touching the live worktree or `.git/index`.
+///
+/// - When `expected_old_oid` is `Some(oid)`, reads `oid`'s tree, chains `-p oid`, and advances
+///   `refs/heads/<branch_name>` via atomic `git update-ref <ref> <new> <oid>`.
+/// - When `expected_old_oid` is `None`, branches from `HEAD` and creates `refs/heads/<branch_name>`
+///   atomically via `git update-ref <ref> <new> 0000...` so concurrent creators cannot clobber it.
+/// - Preserves executable (`100755`) and symlink (`120000`) file modes from `sandbox_repo`.
+#[allow(clippy::too_many_arguments)]
 pub fn commit_sandbox_to_branch(
     git_paths: &GitPaths,
     sandbox_repo: &Path,
@@ -225,86 +421,149 @@ pub fn commit_sandbox_to_branch(
     deleted_rel_paths: &[PathBuf],
     branch_name: &str,
     message: &str,
+    expected_old_oid: Option<&str>,
 ) -> Result<(String, String), String> {
-    let tx_index = scratch_dir.join(format!(
+    let ref_name = format!("refs/heads/{branch_name}");
+    let chk = Command::new("/usr/bin/git")
+        .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .args(["check-ref-format", &ref_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("git check-ref-format: {e}"))?;
+    if !chk.success() {
+        return Err(format!("invalid branch name: '{branch_name}'"));
+    }
+
+    let parent_sha = match expected_old_oid {
+        Some(oid) => oid.to_string(),
+        None => {
+            let head = head_commit_sha(&git_paths.worktree_root);
+            if head.is_empty() {
+                return Err("cannot commit to branch: repository has no HEAD commit".to_string());
+            }
+            head
+        }
+    };
+
+    let tx_index = TempIndexGuard(scratch_dir.join(format!(
         "txd_br_idx_{}_{}",
         branch_name.replace('/', "_"),
         now_nanos()
-    ));
+    )));
 
     let read_out = Command::new("/usr/bin/git")
         .current_dir(&git_paths.worktree_root)
-        .env("GIT_INDEX_FILE", &tx_index)
-        .args(["read-tree", "HEAD"])
+        .env("GIT_DIR", &git_paths.git_dir)
+        .env("GIT_INDEX_FILE", &tx_index.0)
+        .args(["read-tree", &parent_sha])
         .output()
         .map_err(|e| e.to_string())?;
     if !read_out.status.success() {
-        let _ = fs::remove_file(&tx_index);
         return Err(String::from_utf8_lossy(&read_out.stderr).into_owned());
     }
 
     if !deleted_rel_paths.is_empty() {
         let rm_out = Command::new("/usr/bin/git")
             .current_dir(&git_paths.worktree_root)
-            .env("GIT_INDEX_FILE", &tx_index)
+            .env("GIT_DIR", &git_paths.git_dir)
+            .env("GIT_INDEX_FILE", &tx_index.0)
             .args(["update-index", "--force-remove", "--"])
             .args(deleted_rel_paths)
             .output()
             .map_err(|e| e.to_string())?;
         if !rm_out.status.success() {
-            let _ = fs::remove_file(&tx_index);
             return Err(String::from_utf8_lossy(&rm_out.stderr).into_owned());
         }
     }
 
     for rel in written_rel_paths {
         let abs_sandbox_file = sandbox_repo.join(rel);
-        let hash_out = Command::new("/usr/bin/git")
-            .current_dir(&git_paths.worktree_root)
-            .arg("hash-object")
-            .arg("-w")
-            .arg(&abs_sandbox_file)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !hash_out.status.success() {
-            let _ = fs::remove_file(&tx_index);
-            return Err(String::from_utf8_lossy(&hash_out.stderr).into_owned());
-        }
-        let blob_sha = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
+        let meta = fs::symlink_metadata(&abs_sandbox_file)
+            .map_err(|e| format!("stat {}: {e}", abs_sandbox_file.display()))?;
+
+        let (mode_str, blob_sha) = if meta.file_type().is_symlink() {
+            let target = fs::read_link(&abs_sandbox_file)
+                .map_err(|e| format!("readlink {}: {e}", abs_sandbox_file.display()))?;
+            let mut child = Command::new("/usr/bin/git")
+                .current_dir(&git_paths.worktree_root)
+                .env("GIT_DIR", &git_paths.git_dir)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(target.as_os_str().as_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+            let hash_out = child.wait_with_output().map_err(|e| e.to_string())?;
+            if !hash_out.status.success() {
+                return Err(String::from_utf8_lossy(&hash_out.stderr).into_owned());
+            }
+            (
+                "120000",
+                String::from_utf8_lossy(&hash_out.stdout).trim().to_string(),
+            )
+        } else {
+            let hash_out = Command::new("/usr/bin/git")
+                .current_dir(&git_paths.worktree_root)
+                .env("GIT_DIR", &git_paths.git_dir)
+                .arg("hash-object")
+                .arg("-w")
+                .arg(&abs_sandbox_file)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !hash_out.status.success() {
+                return Err(String::from_utf8_lossy(&hash_out.stderr).into_owned());
+            }
+            let mode = if (meta.permissions().mode() & 0o111) != 0 {
+                "100755"
+            } else {
+                "100644"
+            };
+            (
+                mode,
+                String::from_utf8_lossy(&hash_out.stdout).trim().to_string(),
+            )
+        };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
 
         let upd = Command::new("/usr/bin/git")
             .current_dir(&git_paths.worktree_root)
-            .env("GIT_INDEX_FILE", &tx_index)
+            .env("GIT_DIR", &git_paths.git_dir)
+            .env("GIT_INDEX_FILE", &tx_index.0)
             .args([
                 "update-index",
                 "--add",
                 "--cacheinfo",
-                &format!("100644,{blob_sha},{rel_str}"),
+                &format!("{mode_str},{blob_sha},{rel_str}"),
             ])
             .output()
             .map_err(|e| e.to_string())?;
         if !upd.status.success() {
-            let _ = fs::remove_file(&tx_index);
             return Err(String::from_utf8_lossy(&upd.stderr).into_owned());
         }
     }
 
     let wt_out = Command::new("/usr/bin/git")
         .current_dir(&git_paths.worktree_root)
-        .env("GIT_INDEX_FILE", &tx_index)
+        .env("GIT_DIR", &git_paths.git_dir)
+        .env("GIT_INDEX_FILE", &tx_index.0)
         .arg("write-tree")
         .output()
         .map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(&tx_index);
     if !wt_out.status.success() {
         return Err(String::from_utf8_lossy(&wt_out.stderr).into_owned());
     }
     let tree_sha = String::from_utf8_lossy(&wt_out.stdout).trim().to_string();
 
-    let parent_sha = head_commit_sha(&git_paths.worktree_root);
     let ct_out = Command::new("/usr/bin/git")
         .current_dir(&git_paths.worktree_root)
+        .env("GIT_DIR", &git_paths.git_dir)
         .args(["commit-tree", &tree_sha, "-p", &parent_sha, "-m", message])
         .output()
         .map_err(|e| e.to_string())?;
@@ -313,14 +572,18 @@ pub fn commit_sandbox_to_branch(
     }
     let commit_sha = String::from_utf8_lossy(&ct_out.stdout).trim().to_string();
 
-    let ref_name = format!("refs/heads/{branch_name}");
+    let cas_old = expected_old_oid.unwrap_or(ZERO_OID);
     let ur_out = Command::new("/usr/bin/git")
         .current_dir(&git_paths.worktree_root)
-        .args(["update-ref", &ref_name, &commit_sha])
+        .env("GIT_DIR", &git_paths.git_dir)
+        .args(["update-ref", &ref_name, &commit_sha, cas_old])
         .output()
         .map_err(|e| e.to_string())?;
     if !ur_out.status.success() {
-        return Err(String::from_utf8_lossy(&ur_out.stderr).into_owned());
+        let stderr = String::from_utf8_lossy(&ur_out.stderr).trim().to_string();
+        return Err(format!(
+            "branch ref conflict updating {ref_name} (expected {cas_old}): {stderr}"
+        ));
     }
 
     Ok((tree_sha, commit_sha))
@@ -647,6 +910,268 @@ mod tests {
             fs::read_to_string(slot.join("b.ts")).unwrap(),
             "export const b = 1;\n"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compute_sandbox_tree_sha_ignores_concurrent_staged_index_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "txd_git_hermetic_{}_{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let run = |args: &[&str]| {
+            let s = Command::new("/usr/bin/git")
+                .current_dir(&tmp)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(s.success());
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        fs::write(tmp.join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(tmp.join("b.ts"), "export const b = 1;\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "--no-verify", "-m", "init"]);
+
+        let gp = GitPaths::resolve(&tmp).unwrap();
+        let sandbox = tmp.join(".sandbox");
+        let scratch = tmp.join(".scratch");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(sandbox.join("a.ts"), "export const a = 2;\n").unwrap();
+        fs::write(sandbox.join("b.ts"), "export const b = 1;\n").unwrap();
+
+        // Compute clean expected tree SHA (HEAD + a.ts=2) BEFORE staging unverified b.ts.
+        let clean_sha = compute_sandbox_tree_sha(
+            &gp,
+            &sandbox,
+            &scratch,
+            &[PathBuf::from("a.ts")],
+            &[],
+        )
+        .unwrap();
+
+        // Concurrent `git add b.ts` stages an unverified edit into `.git/index`!
+        fs::write(tmp.join("b.ts"), "export const b = 'UNVERIFIED';\n").unwrap();
+        run(&["add", "b.ts"]);
+
+        let sha_with_staged_b = compute_sandbox_tree_sha(
+            &gp,
+            &sandbox,
+            &scratch,
+            &[PathBuf::from("a.ts")],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(
+            sha_with_staged_b, clean_sha,
+            "compute_sandbox_tree_sha must not leak concurrently staged .git/index entries into receipt TreeSHA"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn commit_sandbox_to_branch_advances_tip_enforces_cas_and_preserves_exec_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "txd_git_branch_cas_{}_{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let run = |args: &[&str]| {
+            let s = Command::new("/usr/bin/git")
+                .current_dir(&tmp)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(s.success());
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        fs::write(tmp.join("a.ts"), "export const a = 1;\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "--no-verify", "-m", "init"]);
+
+        let gp = GitPaths::resolve(&tmp).unwrap();
+        let sandbox = tmp.join(".sandbox");
+        let scratch = tmp.join(".scratch");
+        fs::create_dir_all(sandbox.join("bin")).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+
+        // First commit: create branch with executable script bin/run.sh.
+        fs::write(sandbox.join("bin/run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(sandbox.join("bin/run.sh"), fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(resolve_branch_tip(&gp, "feat/x").unwrap(), None);
+
+        let (_, c1) = commit_sandbox_to_branch(
+            &gp,
+            &sandbox,
+            &scratch,
+            &[PathBuf::from("bin/run.sh")],
+            &[],
+            "feat/x",
+            "first",
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolve_branch_tip(&gp, "feat/x").unwrap().as_deref(), Some(c1.as_str()));
+
+        // Verify executable mode 100755 was preserved on the branch tree.
+        let ls_tree = Command::new("/usr/bin/git")
+            .current_dir(&tmp)
+            .args(["ls-tree", &c1, "bin/run.sh"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&ls_tree.stdout).starts_with("100755 blob "));
+
+        // Concurrent creator with expected_old_oid = None must fail CAS instead of clobbering c1!
+        fs::write(sandbox.join("c.ts"), "export const c = 1;\n").unwrap();
+        let err = commit_sandbox_to_branch(
+            &gp,
+            &sandbox,
+            &scratch,
+            &[PathBuf::from("c.ts")],
+            &[],
+            "feat/x",
+            "stale create",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("conflict"), "expected CAS conflict, got: {err}");
+        assert_eq!(resolve_branch_tip(&gp, "feat/x").unwrap().as_deref(), Some(c1.as_str()));
+
+        // Sequential commit advancing c1 -> c2 succeeds and keeps BOTH bin/run.sh and c.ts!
+        let (_, c2) = commit_sandbox_to_branch(
+            &gp,
+            &sandbox,
+            &scratch,
+            &[PathBuf::from("c.ts")],
+            &[],
+            "feat/x",
+            "second",
+            Some(&c1),
+        )
+        .unwrap();
+        assert_eq!(resolve_branch_tip(&gp, "feat/x").unwrap().as_deref(), Some(c2.as_str()));
+        let parent_out = Command::new("/usr/bin/git")
+            .current_dir(&tmp)
+            .args(["rev-parse", &format!("{c2}^1")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&parent_out.stdout).trim(), c1);
+        assert_eq!(
+            read_blob_at_commit(&gp, &c2, "bin/run.sh").unwrap(),
+            "#!/bin/sh\necho ok\n"
+        );
+        assert_eq!(
+            read_blob_at_commit(&gp, &c2, "c.ts").unwrap(),
+            "export const c = 1;\n"
+        );
+
+        // Stale update against old tip c1 must fail CAS now that tip is c2!
+        fs::write(sandbox.join("a.ts"), "export const a = 2;\n").unwrap();
+        let stale_err = commit_sandbox_to_branch(
+            &gp,
+            &sandbox,
+            &scratch,
+            &[PathBuf::from("a.ts")],
+            &[],
+            "feat/x",
+            "stale advance",
+            Some(&c1),
+        )
+        .unwrap_err();
+        assert!(stale_err.contains("conflict"), "expected CAS conflict, got: {stale_err}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_slot_to_commit_restores_dirty_worktree_to_head_and_materializes_branch_tip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "txd_git_sync_ref_{}_{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let run = |args: &[&str]| {
+            let s = Command::new("/usr/bin/git")
+                .current_dir(&tmp)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(s.success());
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        fs::write(tmp.join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(tmp.join("b.ts"), "export const b = 1;\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "--no-verify", "-m", "init"]);
+
+        let gp = GitPaths::resolve(&tmp).unwrap();
+        let head = head_commit_sha(&tmp);
+
+        // Create branch commit modifying b.ts = 2.
+        let scratch = tmp.join(".scratch");
+        let seed_sandbox = tmp.join(".seed_sandbox");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&seed_sandbox).unwrap();
+        fs::write(seed_sandbox.join("b.ts"), "export const b = 2;\n").unwrap();
+        let (_, br_oid) = commit_sandbox_to_branch(
+            &gp,
+            &seed_sandbox,
+            &scratch,
+            &[PathBuf::from("b.ts")],
+            &[],
+            "feat/y",
+            "branch b=2",
+            None,
+        )
+        .unwrap();
+
+        // Dirty live worktree: modify a.ts, add untracked junk.ts, delete b.ts.
+        fs::write(tmp.join("a.ts"), "export const a = 999;\n").unwrap();
+        fs::write(tmp.join("junk.ts"), "export const junk = true;\n").unwrap();
+        fs::remove_file(tmp.join("b.ts")).unwrap();
+        let dirty = list_worktree_dirty_paths(&gp).unwrap();
+
+        // Simulate slot mirroring dirty live worktree.
+        let slot = tmp.join(".slot_repo");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("a.ts"), "export const a = 999;\n").unwrap();
+        fs::write(slot.join("junk.ts"), "export const junk = true;\n").unwrap();
+
+        // 1. Syncing to HEAD restores a.ts=1, b.ts=1 and deletes untracked junk.ts.
+        let plan_head = sync_slot_to_commit(&gp, &head, &dirty, &slot, &scratch).unwrap();
+        assert_eq!(fs::read_to_string(slot.join("a.ts")).unwrap(), "export const a = 1;\n");
+        assert_eq!(fs::read_to_string(slot.join("b.ts")).unwrap(), "export const b = 1;\n");
+        assert!(!slot.join("junk.ts").exists());
+        assert!(plan_head.remove_paths.contains(&PathBuf::from("junk.ts")));
+
+        // 2. Syncing to branch tip restores a.ts=1, materializes b.ts=2, removes junk.ts.
+        fs::write(slot.join("a.ts"), "export const a = 999;\n").unwrap();
+        fs::write(slot.join("junk.ts"), "export const junk = true;\n").unwrap();
+        let _plan_br = sync_slot_to_commit(&gp, &br_oid, &dirty, &slot, &scratch).unwrap();
+        assert_eq!(fs::read_to_string(slot.join("a.ts")).unwrap(), "export const a = 1;\n");
+        assert_eq!(fs::read_to_string(slot.join("b.ts")).unwrap(), "export const b = 2;\n");
+        assert!(!slot.join("junk.ts").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }
