@@ -15,7 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -917,25 +917,72 @@ fn run_custom_specs(
 
 /// Executes `bun test` runs matching `sovereign-decks/scripts/run-tests.ts`:
 /// - Strips `GIT_*` env vars and forces `NODE_ENV=test`.
-/// - Runs sub-workspace `bunfig.toml` suites (e.g. `apps/web`) from their own `cwd` (`happy-dom`),
-///   sharded into chunks of 16 specs so full-suite runs parallelize instead of timing out serially.
-/// - Spawns every `*.isolated.ts` suite in its OWN fresh isolated process with work-stealing
-///   concurrency bounded by the governor's CPU permit, reading `--preload` rules from `PRELOAD`.
-fn run_bun_specs(
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BunJob {
+    label: String,
+    cwd: PathBuf,
+    args: Vec<String>,
+}
+
+fn bun_supports_isolate() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        Command::new("bun")
+            .args(["test", "--help"])
+            .output()
+            .ok()
+            .map(|out| {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                text.contains("--isolate")
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn push_sharded_bun_jobs(
+    jobs: &mut Vec<BunJob>,
+    base_label: &str,
+    cwd: PathBuf,
+    specs: &[String],
+    timeout_ms_str: &str,
+    supports_isolate: bool,
+) {
+    let chunks: Vec<&[String]> = specs.chunks(16).collect();
+    let shard_total = chunks.len();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let mut args = vec!["test".to_string()];
+        // Give each test file in a multi-file shard a fresh global object & module registry so
+        // `mock.module` / `process.env` never leak across sharded files (Bun >= 1.4).
+        if supports_isolate && chunk.len() > 1 {
+            args.push("--isolate".to_string());
+        }
+        args.push("--timeout".to_string());
+        args.push(timeout_ms_str.to_string());
+        args.extend(chunk.iter().cloned());
+        let label = if shard_total > 1 {
+            format!("{base_label} ({}/{shard_total})", idx + 1)
+        } else {
+            base_label.to_string()
+        };
+        jobs.push(BunJob {
+            label,
+            cwd: cwd.clone(),
+            args,
+        });
+    }
+}
+
+fn build_bun_jobs(
     slot_repo: &Path,
     meta: &WorkspaceTestMeta,
     specs: &[String],
-    timeout: Duration,
-    max_parallel: usize,
-) -> Result<SpecRunOutcome, String> {
-    #[derive(Clone)]
-    struct BunJob {
-        label: String,
-        cwd: PathBuf,
-        args: Vec<String>,
-    }
-
-    let timeout_ms_str = timeout.as_millis().clamp(1000, 90_000).to_string();
+    timeout_ms_str: &str,
+    supports_isolate: bool,
+) -> Result<Vec<BunJob>, String> {
     let mut jobs: Vec<BunJob> = Vec::new();
     let mut isolated = Vec::new();
     let mut by_sub_ws: std::collections::BTreeMap<String, Vec<String>> =
@@ -961,40 +1008,25 @@ fn run_bun_specs(
     }
 
     if !root_rest.is_empty() {
-        let mut args = vec![
-            "test".to_string(),
-            "--timeout".to_string(),
-            timeout_ms_str.clone(),
-        ];
-        args.extend(root_rest);
-        jobs.push(BunJob {
-            label: "default suite".to_string(),
-            cwd: slot_repo.to_path_buf(),
-            args,
-        });
+        push_sharded_bun_jobs(
+            &mut jobs,
+            "default suite",
+            slot_repo.to_path_buf(),
+            &root_rest,
+            timeout_ms_str,
+            supports_isolate,
+        );
     }
 
     for (ws, ws_specs) in by_sub_ws {
-        let chunks: Vec<&[String]> = ws_specs.chunks(16).collect();
-        let shard_total = chunks.len();
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let mut args = vec![
-                "test".to_string(),
-                "--timeout".to_string(),
-                timeout_ms_str.clone(),
-            ];
-            args.extend(chunk.iter().cloned());
-            let label = if shard_total > 1 {
-                format!("{ws} suite ({}/{shard_total})", idx + 1)
-            } else {
-                format!("{ws} suite")
-            };
-            jobs.push(BunJob {
-                label,
-                cwd: slot_repo.join(&ws),
-                args,
-            });
-        }
+        push_sharded_bun_jobs(
+            &mut jobs,
+            &format!("{ws} suite"),
+            slot_repo.join(&ws),
+            &ws_specs,
+            timeout_ms_str,
+            supports_isolate,
+        );
     }
 
     for iso in isolated {
@@ -1004,20 +1036,16 @@ fn run_bun_specs(
             .unwrap_or_else(|| iso.clone());
 
         if !meta.preload_map.is_empty() && !meta.preload_map.contains_key(&fname) {
-            return Ok(SpecRunOutcome {
-                ok: false,
-                passed_tests: 0,
-                failures: vec![format!(
-                    "unclassified isolated suite '{fname}': add to PRELOAD in scripts/run-tests.ts"
-                )],
-            });
+            return Err(format!(
+                "unclassified isolated suite '{fname}': add to PRELOAD in scripts/run-tests.ts"
+            ));
         }
 
         let needs_preload = meta.preload_map.get(&fname).copied().unwrap_or(false);
         let mut args = vec![
             "test".to_string(),
             "--timeout".to_string(),
-            timeout_ms_str.clone(),
+            timeout_ms_str.to_string(),
         ];
         if needs_preload {
             args.push("--preload".to_string());
@@ -1031,6 +1059,40 @@ fn run_bun_specs(
             args,
         });
     }
+
+    Ok(jobs)
+}
+
+/// Runs Bun test suites inside `slot_repo` mirroring `scripts/run-tests.ts`:
+/// - Runs root and sub-workspace `bunfig.toml` suites (e.g. `apps/web`) in 16-spec shards with
+///   per-file `--isolate` (when supported by Bun) so `mock.module` never leaks across files while
+///   staying bounded by the CPU governor's worker count.
+/// - Spawns every `*.isolated.ts` suite in its OWN fresh isolated process with work-stealing
+///   concurrency bounded by the governor's CPU permit, reading `--preload` rules from `PRELOAD`.
+fn run_bun_specs(
+    slot_repo: &Path,
+    meta: &WorkspaceTestMeta,
+    specs: &[String],
+    timeout: Duration,
+    max_parallel: usize,
+) -> Result<SpecRunOutcome, String> {
+    let timeout_ms_str = timeout.as_millis().clamp(1000, 90_000).to_string();
+    let jobs = match build_bun_jobs(
+        slot_repo,
+        meta,
+        specs,
+        &timeout_ms_str,
+        bun_supports_isolate(),
+    ) {
+        Ok(j) => j,
+        Err(msg) => {
+            return Ok(SpecRunOutcome {
+                ok: false,
+                passed_tests: 0,
+                failures: vec![msg],
+            });
+        }
+    };
 
     let mut failures = Vec::new();
     let mut passed_runs = 0usize;
@@ -1052,6 +1114,10 @@ fn run_bun_specs(
                 let mut cmd = Command::new("bun");
                 cmd.args(&job.args)
                     .current_dir(&job.cwd)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .env_remove("GIT_PREFIX")
                     .env("NODE_ENV", "test");
                 let res = run_command_with_timeout(cmd, timeout);
                 local.push((job.label.clone(), res));
@@ -1555,5 +1621,85 @@ mod tests {
 
         drop(slot);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_bun_specs_isolates_mock_module_across_web_shard() {
+        // Skip only if `bun` is absent on this host.
+        if Command::new("bun").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = make_temp_dir("bun_isolate_mock");
+        let web_tests = dir.join("apps/web/tests");
+        fs::create_dir_all(&web_tests).unwrap();
+        fs::write(dir.join("apps/web/bunfig.toml"), "[test]\n").unwrap();
+        fs::write(
+            web_tests.join("shared.ts"),
+            "export const value = 'REAL';\n",
+        )
+        .unwrap();
+        // First file in shard mocks `./shared`; second file expects the unmocked real export.
+        fs::write(
+            web_tests.join("a.test.ts"),
+            "import { expect, mock, test } from 'bun:test';\n\
+             mock.module('./shared', () => ({ value: 'LEAKED' }));\n\
+             test('uses mock', async () => {\n\
+               const m = await import('./shared');\n\
+               expect(m.value).toBe('LEAKED');\n\
+             });\n",
+        )
+        .unwrap();
+        fs::write(
+            web_tests.join("b.test.ts"),
+            "import { expect, test } from 'bun:test';\n\
+             import { value } from './shared';\n\
+             test('sees real export without leak', () => {\n\
+               expect(value).toBe('REAL');\n\
+             });\n",
+        )
+        .unwrap();
+
+        let mut meta = WorkspaceTestMeta::default();
+        meta.sub_bunfig_dirs = vec!["apps/web".to_string()];
+        let specs = vec![
+            "apps/web/tests/a.test.ts".to_string(),
+            "apps/web/tests/b.test.ts".to_string(),
+        ];
+        let outcome = run_bun_specs(&dir, &meta, &specs, Duration::from_secs(15), 2).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            outcome.ok,
+            "mock.module leaked across sharded apps/web files: {:?}",
+            outcome.failures
+        );
+    }
+
+    #[test]
+    fn build_bun_jobs_isolates_multi_file_shards_and_preserves_single_file_runs() {
+        let root = PathBuf::from("/tmp/repo");
+        let mut meta = WorkspaceTestMeta::default();
+        meta.sub_bunfig_dirs = vec!["apps/web".to_string()];
+
+        // 17 root specs -> 2 shards (16 files with --isolate, 1 file without --isolate)
+        // 2 web specs -> 1 shard (2 files with --isolate)
+        let mut specs: Vec<String> = (0..17)
+            .map(|i| format!("server/tests/t{i:02}.test.ts"))
+            .collect();
+        specs.push("apps/web/tests/a.test.tsx".to_string());
+        specs.push("apps/web/tests/b.test.tsx".to_string());
+
+        let jobs_iso = build_bun_jobs(&root, &meta, &specs, "30000", true).unwrap();
+        assert_eq!(jobs_iso.len(), 3);
+        assert_eq!(jobs_iso[0].label, "default suite (1/2)");
+        assert!(jobs_iso[0].args.contains(&"--isolate".to_string()));
+        assert_eq!(jobs_iso[1].label, "default suite (2/2)");
+        assert!(!jobs_iso[1].args.contains(&"--isolate".to_string()));
+        assert_eq!(jobs_iso[2].label, "apps/web suite");
+        assert_eq!(jobs_iso[2].cwd, root.join("apps/web"));
+        assert!(jobs_iso[2].args.contains(&"--isolate".to_string()));
+
+        // Older Bun without `--isolate` omits the flag cleanly.
+        let jobs_no_iso = build_bun_jobs(&root, &meta, &specs, "30000", false).unwrap();
+        assert!(jobs_no_iso.iter().all(|j| !j.args.contains(&"--isolate".to_string())));
     }
 }
