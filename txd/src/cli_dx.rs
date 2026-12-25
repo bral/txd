@@ -2266,7 +2266,8 @@ bun run test:db
     #[test]
     fn wire_hooks_injects_husky_idempotently() {
         let dir = init_temp_git_repo("husky_wire");
-        let husky = dir.join(".husky/pre-commit");
+        let git_paths = GitPaths::resolve(&dir).unwrap();
+        let husky = git_paths.worktree_root.join(".husky/pre-commit");
         fs::create_dir_all(husky.parent().unwrap()).unwrap();
         fs::write(
             &husky,
@@ -2274,7 +2275,6 @@ bun run test:db
         )
         .unwrap();
 
-        let git_paths = GitPaths::resolve(&dir).unwrap();
         let first = wire_hooks(&git_paths).unwrap();
         assert_eq!(first, HookWriteOutcome::InjectedHusky(husky.clone()));
 

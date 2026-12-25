@@ -175,8 +175,7 @@ fn try_main() -> Result<(), String> {
             println!("{resp}");
         }
         "check-receipt" => {
-            let pos = positional_args(&args[2..]);
-            let sha = pos.first().ok_or("missing <tree_sha>")?;
+            let sha = resolve_receipt_tree_sha(&git_paths, &args[2..])?;
             let stage = parse_str_flag(&args[2..], "--stage");
             let db_p = git_paths.shared_db_path();
             if !db_p.exists() {
@@ -184,20 +183,19 @@ fn try_main() -> Result<(), String> {
             }
             let db = StateDb::open_shared_only(&db_p)?;
             let lock_sha = compute_lockfile_hash(&git_paths.worktree_root);
-            if !db.has_stage_receipt(sha, &lock_sha, stage.as_deref())? {
+            if !db.has_stage_receipt(&sha, &lock_sha, stage.as_deref())? {
                 std::process::exit(1);
             }
         }
         "verified-stages" => {
-            let pos = positional_args(&args[2..]);
-            let sha = pos.first().ok_or("missing <tree_sha>")?;
+            let sha = resolve_receipt_tree_sha(&git_paths, &args[2..])?;
             let db_p = git_paths.shared_db_path();
             if !db_p.exists() {
                 return Ok(());
             }
             let db = StateDb::open_shared_only(&db_p)?;
             let lock_sha = compute_lockfile_hash(&git_paths.worktree_root);
-            let stages = db.verified_stages(sha, &lock_sha)?;
+            let stages = db.verified_stages(&sha, &lock_sha)?;
             if !stages.is_empty() {
                 println!("{}", stages.join(","));
             }
@@ -299,12 +297,12 @@ Usage: txd prepare <rel_path>... [--repo <dir>]",
 Usage: txd apply --json '<edits>' [--dry-run] [--branch <name>] [--message <msg>] [--agent-id <id>] [--repo <dir>]",
         ),
         "check-receipt" => Some(
-            "txd check-receipt — Exit 0 if a TreeSHA has a verified receipt for --stage\n\
-Usage: txd check-receipt <tree_sha> [--stage <stage>] [--repo <dir>]",
+            "txd check-receipt — Exit 0 if a TreeSHA (or --staged index) has a verified receipt for --stage\n\
+Usage: txd check-receipt [<tree_sha> | --staged] [--stage <stage>] [--repo <dir>]",
         ),
         "verified-stages" => Some(
-            "txd verified-stages — Print comma-separated verified stages for a TreeSHA\n\
-Usage: txd verified-stages <tree_sha> [--repo <dir>]",
+            "txd verified-stages — Print comma-separated verified stages for a TreeSHA (or --staged index)\n\
+Usage: txd verified-stages [<tree_sha> | --staged] [--repo <dir>]",
         ),
         "clean" => Some(
             "txd clean — Stop daemon(s) and remove cached CoW slot directories\n\
@@ -388,8 +386,8 @@ Usage:
   txd daemon          [--repo <dir>] [--slots <N>]
   txd prepare         <path>... [--repo <dir>]
   txd apply           --json '[...]' [--dry-run] [--branch <name>] [--message <msg>] [--agent-id <id>] [--repo <dir>]
-  txd check-receipt   <tree_sha> [--stage <stage>] [--repo <dir>]
-  txd verified-stages <tree_sha> [--repo <dir>]
+  txd check-receipt   [<tree_sha> | --staged] [--stage <stage>] [--repo <dir>]
+  txd verified-stages [<tree_sha> | --staged] [--repo <dir>]
   txd clean           [--all] [--repo <dir>]
   txd uninstall       [--repo <dir>]
   txd mcp             [--repo <dir>]   (auto-detects active git worktree from cwd)
@@ -399,6 +397,29 @@ Usage:
   txd help            [<subcommand>]",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+fn resolve_receipt_tree_sha(git_paths: &GitPaths, args: &[String]) -> Result<String, String> {
+    if has_flag(args, "--staged") {
+        let out = std::process::Command::new("/usr/bin/git")
+            .current_dir(&git_paths.worktree_root)
+            .env("GIT_DIR", &git_paths.git_dir)
+            .arg("write-tree")
+            .output()
+            .map_err(|e| format!("git write-tree: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if sha.is_empty() {
+            return Err("git write-tree returned empty SHA".to_string());
+        }
+        return Ok(sha);
+    }
+    let pos = positional_args(args);
+    pos.first()
+        .cloned()
+        .ok_or_else(|| "missing <tree_sha> (or pass --staged)".to_string())
 }
 
 #[cfg(test)]
@@ -456,5 +477,39 @@ mod tests {
         ]))
         .unwrap();
         assert!(out_short.is_none());
+    }
+
+    #[test]
+    fn resolve_receipt_tree_sha_supports_explicit_sha_and_staged_index() {
+        let tmp = std::env::temp_dir().join(format!("txd_main_staged_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("/usr/bin/git")
+                    .current_dir(&tmp)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(tmp.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "--no-verify", "-m", "init"]);
+
+        let gp = GitPaths::resolve(&tmp).unwrap();
+        assert_eq!(
+            resolve_receipt_tree_sha(&gp, &vec_args(&["abc123", "--stage", "typecheck"])).unwrap(),
+            "abc123"
+        );
+        let staged = resolve_receipt_tree_sha(&gp, &vec_args(&["--staged"])).unwrap();
+        assert_eq!(staged.len(), 40);
+        assert!(resolve_receipt_tree_sha(&gp, &vec_args(&["--stage", "typecheck"])).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
